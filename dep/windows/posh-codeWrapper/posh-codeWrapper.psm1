@@ -1,4 +1,4 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 
 $script:HomeDir   = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $script:LocalApp  = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $script:HomeDir '.local' }
