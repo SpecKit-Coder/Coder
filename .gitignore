@@ -1,0 +1,34 @@
+# Secrets. .env holds CODER_LLM_KEYS, the agent and git tokens, and the PA service-principal secret.
+.env
+.env.*
+!.env.example
+
+# Host-side scratch
+*.log
+.DS_Store
+Thumbs.db
+
+# Node / .NET build output, in case anything is ever built in-tree
+node_modules/
+dist/
+build/
+out/
+obj/
+*.tsbuildinfo
+.turbo/
+test-results/
+playwright-report/
+
+# Plan-execution scratch: ledgers, per-task briefs and review diffs.
+# docs/tool-neovim.md already describes this directory as gitignored.
+.superpowers/
+
+# Rust build output
+target/
+
+# Locally built napi addon
+vision/packages/core/*.node
+
+# The cdh web bundle is a build input fetched by dep/scripts/fetch-harness.sh, never committed.
+/coder-harness/*
+!/coder-harness/README.md
