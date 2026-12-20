@@ -747,14 +747,14 @@ try {
         }
 
         $listLines = @($r.List -split "`r?`n" | Where-Object { $_.Trim() })
-        if ($listLines[0] -notmatch '^Container\s+Status\s+Port\s+Vision\s+Path\s*$') {
+        if ($listLines[0] -notmatch '^Container\s+Status\s+Port\s+Vision\s+Harness\s+Path\s*$') {
             throw "coder list does not render as a table, first line: [$($listLines[0])]`n$($r.List)"
         }
         if ($r.List -notmatch '(?m)^coder-new-00000001\s+Up 1 minute\s+22001\s+http://localhost:24321\s+/work/new\s*$') {
             throw "coder list prints the wrong row:`n$($r.List)"
         }
         $statusLines = @($r.Status -split "`r?`n" | Where-Object { $_.Trim() })
-        if ($statusLines[0] -notmatch '^Container\s+Status\s+Mount\s+Vision\s+Path\s*$') {
+        if ($statusLines[0] -notmatch '^Container\s+Status\s+Mount\s+Vision\s+Harness\s+Path\s*$') {
             throw "coder status does not render as a table, first line: [$($statusLines[0])]`n$($r.Status)"
         }
         foreach ($text in $r.List, $r.Status) {
