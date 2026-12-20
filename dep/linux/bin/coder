@@ -781,9 +781,37 @@ harness_port() {
     if [ -n "$p" ]; then printf '%s\n' "$p"; fi
 }
 
+# The URL with the access token, from the coder-harness-web the image starts at boot. cdh web
+# mints a new token on every start, so it is read back each time rather than recorded. An image
+# whose launcher predates `url` runs it in the foreground instead, hence the probe for
+# HARNESS_WEB_PIDFILE first.
+harness_web_url() { # name [tries]
+    local i u rc
+    docker exec "$1" grep -q HARNESS_WEB_PIDFILE /usr/local/bin/coder-harness-web 2>/dev/null || return 2
+    # Exit 3 is "not running": past the first seconds after boot, when the entrypoint may not have
+    # launched it yet, that is an answer rather than a reason to keep polling.
+    for ((i = 0; i < ${2:-30}; i++)); do
+        rc=0
+        u="$(docker exec -u coder "$1" coder-harness-web url 2>/dev/null)" || rc=$?
+        if [ "$rc" = 0 ] && [ -n "$u" ]; then printf '%s\n' "$u"; return 0; fi
+        if [ "$rc" = 3 ] && [ "$i" -ge 6 ]; then return 1; fi
+        sleep 0.5
+    done
+    return 1
+}
+
 show_harness_url() { # port
-    if [ -n "$1" ]; then note green "Harness: http://localhost:$1 (start it in the container with coder-harness-web)"; return 0; fi
-    note darkgray "Harness: $KEY_NAME has no Harness port (created before it was published); coder clean; coder start"
+    local u rc=0
+    if [ -z "$1" ]; then
+        note darkgray "Harness: $KEY_NAME has no Harness port (created before it was published); coder clean; coder start"
+        return 0
+    fi
+    u="$(harness_web_url "$KEY_NAME")" || rc=$?
+    case "$rc" in
+        0) note green "Harness: $u" ;;
+        2) note green "Harness: http://127.0.0.1:$1 (start it in the container with coder-harness-web)" ;;
+        *) note yellow "Harness: http://127.0.0.1:$1 is not running; in the container: coder-harness-web" ;;
+    esac
 }
 
 # posh-codeWrapper.psm1: Show-CoderVisionUrl.
@@ -1630,7 +1658,7 @@ EOF
 # for every command except exec and pwsh, after it too. Those two
 # take the rest verbatim, which is what lets `coder exec ls -la` through.
 coder_main() {
-    local cmd path="$PWD" isolate=0 o v port vport hport pub status rc
+    local cmd path="$PWD" isolate=0 o v port vport hport pub status rc u
     local rest=()
 
     # Leading options, then the command.
@@ -1811,8 +1839,10 @@ coder_main() {
             status="$(container_status "$KEY_NAME")"
             vport="$(vision_port)"
             hport="$(harness_port)"
+            if [ "$status" = running ] && [ -n "$hport" ] && u="$(harness_web_url "$KEY_NAME" 1)"; then hport="$u"
+            elif [ -n "$hport" ]; then hport="http://127.0.0.1:$hport"; fi
             printf 'Path       %s\nContainer  %s\nStatus     %s\nMount      %s\nVision     %s\nHarness    %s\n' \
-                "$KEY_PATH" "$KEY_NAME" "$status" "$KEY_MOUNT" "${vport:+http://localhost:}${vport:--}" "${hport:+http://localhost:}${hport:--}"
+                "$KEY_PATH" "$KEY_NAME" "$status" "$KEY_MOUNT" "${vport:+http://localhost:}${vport:--}" "${hport:--}"
             if [ -z "$vport" ] && [ "$status" != absent ]; then show_vision_url ''; fi ;;
 
         list)
