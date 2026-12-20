@@ -16,8 +16,9 @@
 #               the two twins stay diffable and this check runs on a Mac.
 #
 #   functions - the driver is sourced and its pure functions called directly,
-#               including the Linux-only ones: engine detection, the uid build
-#               args, the table fallback and the SELinux switch.
+#               including the Linux-only ones: engine detection, the host ids
+#               passed to the container, the table fallback and the SELinux
+#               switch.
 #
 #   install   - install-linux.sh run for real against a scratch HOME, then the
 #               installed links run from a neutral folder and from a fresh
@@ -29,7 +30,6 @@ driver="$repo/dep/linux/bin/coder"
 installer="$repo/install-linux.sh"
 module="$repo/dep/windows/posh-codeWrapper/posh-codeWrapper.psm1"
 manifest="$repo/dep/windows/posh-codeWrapper/posh-codeWrapper.psd1"
-dockerfile="$repo/Dockerfile"
 compose="$repo/docker-compose.yml"
 fails=0
 checks=0
@@ -132,9 +132,10 @@ if [ -f "$module" ]; then
     got="$(drv 'usage_coder' | grep -iE 'continue|seed-config|(^|[^[:alnum:]-])cn([^[:alnum:]-]|$)' || true)"
     [ -z "$got" ] || bad "usage still names Continue: $(echo $got)"
 
-    for pair in 'SecretVarPattern:SECRET_VAR_RE' 'Image:IMAGE' 'PortBase:PORT_BASE' 'PortSpan:PORT_SPAN' \
+    for pair in 'SecretVarPattern:SECRET_VAR_RE' 'PortBase:PORT_BASE' 'PortSpan:PORT_SPAN' \
                 'VisionPortBase:VISION_PORT_BASE' 'VisionPortSpan:VISION_PORT_SPAN' \
-                'VisionMount:VISION_MOUNT'; do
+                'VisionMount:VISION_MOUNT' 'RootMarker:ROOT_MARKER' 'DefaultImage:IMAGE_REPO_DEFAULT' \
+                'DefaultImageTag:IMAGE_TAG_DEFAULT' 'LegacyImageRepo:LEGACY_IMAGE_REPO'; do
         check
         want="$(sed -n "s/^\\\$script:${pair%%:*} *= *'\{0,1\}\([^' ]*\)'\{0,1\} *\$/\1/p" "$module" | head -n 1)"
         got="$(drv "printf '%s' \"\$${pair#*:}\"")"
@@ -143,8 +144,16 @@ if [ -f "$module" ]; then
         fi
     done
 
+    # The image is resolved at run time on both sides, from the same two settings.
     check
-    want="$(sed -n "s/^ *@{ Cmd = 'coder list'; *Text = '\(.*\)' },\{0,1\} *\$/\1/p" "$module")"
+    for v in CODER_IMAGE CODER_IMAGE_TAG; do
+        grep -qF "'$v'" "$module" || bad "the psm1 does not read $v"
+    done
+
+    check
+    # The psm1 opens each line with an emoji and ' - ', which a terminal
+    # without the font shows as a box; the driver leaves it off.
+    want="$(sed -n "s/^ *@{ Cmd = 'coder list'; *Text = '\(.*\)' },\{0,1\} *\$/\1/p" "$module" | sed 's/^[^A-Za-z]* - //')"
     got="$(drv 'for l in "${SPLASH_COMMANDS[@]}"; do case "$l" in "coder list|"*) printf "%s" "${l#*|}" ;; esac; done')"
     if [ -z "$want" ] || [ "$want" != "$got" ]; then
         bad "the coder list line of the splash differs: psm1 '$want', driver '$got'"
@@ -181,22 +190,17 @@ if [ -f "$manifest" ]; then
     done
 fi
 
-# What the driver reads off the image and passes to the build. Two files, one
-# contract: rename the label or the arg on one side and the uid check turns
-# into a warning that fires for everyone, or a build arg nothing declares.
+# docker-compose.yml starts the same image the driver does, from the same two
+# settings and defaults, and hands the host ids through the way new_container
+# does on a native engine.
 check
-final="$(sed -n '/^FROM .* AS final$/,$p' "$dockerfile")"
-for want in 'ARG CODER_UID=1001' 'ARG CODER_GID=1001' 'LABEL coder.uid="${CODER_UID}" coder.gid="${CODER_GID}"' \
-            'XDG_RUNTIME_DIR=/run/user/${CODER_UID}' 'XDG_RUNTIME_DIR=\"/run/user/${CODER_UID}\"'; do
-    case "$final" in *"$want"*) ;; *) bad "the Dockerfile's final stage lacks: $want" ;; esac
+want="$(drv 'printf "image: \"\${CODER_IMAGE:-%s}:\${CODER_IMAGE_TAG:-%s}\"" "$IMAGE_REPO_DEFAULT" "$IMAGE_TAG_DEFAULT"')"
+grep -qF -- "$want" "$compose" || bad "docker-compose.yml does not name the image as: $want"
+check
+for want in 'CODER_HOST_UID: "${CODER_HOST_UID:-}"' 'CODER_HOST_GID: "${CODER_HOST_GID:-}"'; do
+    grep -qF -- "$want" "$compose" || bad "docker-compose.yml does not pass $want"
 done
-grep -q 'coder\.uid' "$driver" || bad "the driver no longer reads the coder.uid label"
-check
-case "$final" in *'LABEL coder.harness="${CODER_AGENT_HARNESS}"'*) ;; *) bad "the Dockerfile's final stage lacks the coder.harness label" ;; esac
 grep -q 'coder\.harness' "$driver" || bad "the driver no longer reads the coder.harness label"
-grep -q 'CODER_AGENT_HARNESS: "${CODER_AGENT_HARNESS:-1}"' "$compose" || bad "docker-compose.yml does not pass CODER_AGENT_HARNESS to the build"
-check
-grep -q 'CODER_UID: "${CODER_UID:-1001}"' "$compose" || bad "docker-compose.yml does not pass CODER_UID to the build"
 
 # ------------------------------------------------------------------- parse ---
 for s in "$driver" "$installer" "${BASH_SOURCE[0]}"; do
@@ -263,7 +267,7 @@ CODER_LLM_KEYS=from-session'
 [ "$got" = "$want" ] || bad "container_env: expected .env to win and empty to fall through, got: $(echo $got)"
 
 # CODER_AGENT_HARNESS: .env over the session, 1 when set nowhere, and anything
-# but 1-4 refused before it reaches a build or a container.
+# but 1-4 refused before it reaches a container.
 harness() { # dotenv-lines session-value
     env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" ${2:+CODER_AGENT_HARNESS="$2"} \
         "$BASH_BIN" -c 'source "$0"; DOTENV_LINES="$1"; agent_harness' "$driver" "$1" 2>/dev/null
@@ -300,7 +304,7 @@ got="$(env -i HOME="$tmp/mount-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
     docker() { printf "%s\n" "$@" > "$HOME/run.argv"; }
     KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
     DOTENV_LINES=CODER_AGENT_HARNESS=2
-    new_container 22000 key 0 24000
+    new_container 22000 key 0 24000 26000
     grep -A1 -x -- --volume "$HOME/run.argv" | grep "/\.coder/"
     ls "$HOME/.coder"' "$driver" 2>&1)"
 want="$tmp/mount-home/.coder/cdx:/home/coder/.codex
@@ -322,7 +326,7 @@ got="$(env -i HOME="$tmp/mount-shuffled" PATH="$BASE_PATH" "$BASH_BIN" -c '
     KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
     DOTENV_LINES=CODER_AGENT_HARNESS=2
     AGENT_MOUNTS=(cld:4:/w cop:2:/x agents:1:/y)
-    new_container 22000 key 0 24000
+    new_container 22000 key 0 24000 26000
     grep -A1 -x -- --volume "$HOME/run.argv" | grep "/\.coder/" | grep -v /data/vision' "$driver" 2>&1)"
 want="$tmp/mount-shuffled/.coder/cop:/x
 $tmp/mount-shuffled/.coder/agents:/y"
@@ -336,7 +340,7 @@ got="$(env -i HOME="$tmp/vision-mount-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
     docker() { printf "%s\n" "$@" > "$HOME/run.argv"; if [ -d "$HOME/.coder/vision/$KEY_NAME" ]; then echo existed > "$HOME/existed"; fi; }
     KEY_NAME=coder-demo-0000abcd KEY_SAFE=demo KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/demo
     DOTENV_LINES=CODER_AGENT_HARNESS=1
-    new_container 22000 key 0 24123
+    new_container 22000 key 0 24123 26123
     cat "$HOME/existed"
     grep -A1 -x -- --volume "$HOME/run.argv" | grep /data/vision
     ls "$HOME/.coder/vision"' "$driver" 2>&1)"
@@ -353,7 +357,7 @@ got="$(env -i HOME="$tmp/vision-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
     docker() { printf "%s\n" "$@" > "$HOME/run.argv"; }
     KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
     DOTENV_LINES=CODER_AGENT_HARNESS=1
-    new_container 22000 key 0 24123
+    new_container 22000 key 0 24123 26123
     awk "p { print p \" \" \$0 } { p = (\$0 ~ /^--/) ? \$0 : \"\" }" "$HOME/run.argv" | grep 24123' "$driver" 2>&1)"
 want='--label coder.vision.port=24123
 --publish 127.0.0.1:24123:9999
@@ -384,8 +388,8 @@ got="$(state_drv '<no value>' 'printf "%s %s %s" "$(resolve_port)" "$(resolve_po
 [ "$got" = '22111 24043 ' ] || bad "six-field state line: expected ssh 22111 reused, Vision 24043 (past b's 24042) and no recorded Vision port, got '$got'"
 check
 state_drv '' 'state_put 0000002a 22111 coder-a-0000002a /work/a /a 24043'
-got="$(awk -F '\t' '{ print $1 ":" NF ":" $NF }' "$sfile" | LC_ALL=C sort | tr '\n' ' ')"
-[ "$got" = '0000002a:7:24043 0000002b:7:24042 0000002c:6:2026-01-01T00:00:00Z ' ] || bad "state_put rewrote state.tsv as: $got"
+got="$(awk -F '\t' '{ print $1 ":" NF ":" $7 }' "$sfile" | LC_ALL=C sort | tr '\n' ' ')"
+[ "$got" = '0000002a:8:24043 0000002b:7:24042 0000002c:6: ' ] || bad "state_put rewrote state.tsv as: $got"
 check
 got="$(state_drv '<no value>' 'printf "%s %s" "$(resolve_port vision)" "$(vision_port)"')"
 [ "$got" = '24043 24043' ] || bad "a recorded Vision port was not reused: '$got'"
@@ -417,9 +421,9 @@ got="$(cd "$lhome/proj" && env -i HOME="$lhome" PATH="$BASE_PATH" "$BASH_BIN" -c
         esac
     }
     coder_main list' "$driver" 2>/dev/null | sed 's/  */ /g')"
-want='CONTAINER STATUS PORT VISION PATH
-coder-pipe-0000002a Up 3 minutes 22042 http://localhost:24042 /srv/a|b/c d|
-coder-gone-0000002b Exited (0) 1 hour ago - - -'
+want='CONTAINER STATUS PORT VISION HARNESS PATH
+coder-pipe-0000002a Up 3 minutes 22042 http://localhost:24042 - /srv/a|b/c d|
+coder-gone-0000002b Exited (0) 1 hour ago - - - -'
 [ "$got" = "$want" ] || { bad "coder list with a | in the path got:"; printf '%s\n' "$got" | sed 's/^/      /' >&2; }
 
 # clean and nukecoder remove containers, volumes, images, host keys and state,
@@ -543,7 +547,7 @@ got="$(drv 'printf "%s %s %s" "$(norm_opt --isolate-node-modules)" "$(norm_opt -
 [ "$got" = 'isolatenodemodules isolatenodemodules whatif' ] || bad "norm_opt: $got"
 
 # Which engine: the strings `docker info` prints for each. The desktop and
-# rootless cases decide whether a rebuild can help at all.
+# rootless cases decide whether the host ids can help at all.
 check
 got="$(drv 'for s in "Docker Desktop|name=seccomp,profile=unconfined name=cgroupns" \
                      "Ubuntu 24.04.1 LTS|name=seccomp,profile=builtin name=rootless name=cgroupns" \
@@ -551,15 +555,50 @@ got="$(drv 'for s in "Docker Desktop|name=seccomp,profile=unconfined name=cgroup
                      "" "|"; do printf "%s " "$(engine_kind_of "$s")"; done')"
 [ "$got" = 'desktop rootless engine unknown unknown ' ] || bad "engine_kind_of: $got"
 
-# The uid build args: only a native engine and a regular-user uid get them.
+# The host ids: only a native engine gets CODER_HOST_UID/GID, and the
+# entrypoint takes them only inside 1000-60000.
 check
-got="$(drv 'uid_build_args engine 1000 1000 | tr "\n" " "')"
-[ "$got" = '--build-arg CODER_UID=1000 --build-arg CODER_GID=1000 ' ] || bad "uid_build_args engine 1000: '$got'"
-for c in 'engine 0 0' 'engine 999 999' 'engine 70000 1000' 'engine 1000 70000' 'engine x 1000' 'desktop 1000 1000' 'rootless 1000 1000' 'unknown 1000 1000'; do
+got="$(drv 'host_id_args engine 1000 1001 | tr "\n" " "')"
+[ "$got" = '--env CODER_HOST_UID=1000 --env CODER_HOST_GID=1001 ' ] || bad "host_id_args engine 1000 1001: '$got'"
+for c in 'desktop 1000 1000' 'rootless 1000 1000' 'unknown 1000 1000'; do
     check
-    got="$(drv "uid_build_args $c")"
-    [ -z "$got" ] || bad "uid_build_args $c should build the default image, got '$got'"
+    got="$(drv "host_id_args $c")"
+    [ -z "$got" ] || bad "host_id_args $c should pass no ids, got '$got'"
 done
+check
+got="$(drv 'for c in "1000 1000" "60000 60000" "0 0" "999 1000" "1000 999" "60001 1000" "1000 70000" "x 1000" ""; do
+               if host_ids_in_range $c; then printf "y "; else printf "n "; fi; done')"
+[ "$got" = 'y y n n n n n n n ' ] || bad "host_ids_in_range: $got"
+
+# new_container, end to end through stubs for docker and id: the ids reach
+# docker run on a native engine, an id outside the range is warned about, and
+# Docker Desktop gets neither.
+ids_run() { # docker-info uid gid
+    env -i HOME="$tmp/ids-home" PATH="$BASE_PATH" INFO="$1" U="$2" G="$3" "$BASH_BIN" -c '
+        source "$0"
+        mkdir -p "$HOME"
+        docker() { case "$1" in info) printf "%s\n" "$INFO" ;; run) printf "%s\n" "$@" > "$HOME/run.argv" ;; esac; }
+        id() { case "$1" in -u) echo "$U" ;; -g) echo "$G" ;; esac; }
+        KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
+        DOTENV_LINES=CODER_AGENT_HARNESS=1
+        new_container 22000 key 0 24000 26000 2> "$HOME/err"
+        awk "p { print p \" \" \$0 } { p = (\$0 ~ /^--/) ? \$0 : \"\" }" "$HOME/run.argv" | grep CODER_HOST_
+        cat "$HOME/err"' "$driver" 2>&1
+}
+engine_info='Debian GNU/Linux 12 (bookworm)|name=apparmor name=seccomp,profile=builtin'
+check
+got="$(ids_run "$engine_info" 1000 1000)"
+[ "$got" = '--env CODER_HOST_UID=1000
+--env CODER_HOST_GID=1000' ] || bad "new_container on a native engine: $(echo $got)"
+check
+got="$(ids_run "$engine_info" 999 999)"
+case "$got" in *'--env CODER_HOST_UID=999'*'keeps uid 1001'*) ;; *) bad "an out-of-range uid on a native engine was not passed and warned about: $(echo $got)" ;; esac
+check
+got="$(ids_run 'Docker Desktop|name=seccomp,profile=unconfined' 1000 1000)"
+[ -z "$got" ] || bad "new_container on Docker Desktop passed ids or warned: $(echo $got)"
+check
+hits="$(grep -nE 'uid_build_args|check_image_uid|CODER_UID' "$driver" || true)"
+[ -z "$hits" ] || bad "the driver still carries the build-time uid: $hits"
 
 check
 got="$(printf 'KIND|TARGET|ACTION|ERROR\ncontainer|coder-a-12345678|stopped|\nvolume|coder-config|failed|in use\n' |
@@ -597,6 +636,200 @@ kill -0 "$ours" 2>/dev/null && bad "stop_pid_if_ours left a process named coder 
 kill -0 "$theirs" 2>/dev/null || bad "stop_pid_if_ours killed a process that is not ours"
 kill "$ours" "$theirs" 2>/dev/null
 
+# ------------------------------------------------- the image and coder pull ---
+# IMAGE is <CODER_IMAGE>:<CODER_IMAGE_TAG>: the defaults until the .env is read,
+# then the .env over the session, an EMPTY .env value falling through to the
+# session, and a repository that carries its own tag refused.
+img() { # dotenv-lines [NAME=value session variables...]
+    local lines="$1"; shift
+    env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" "$@" \
+        "$BASH_BIN" -c 'source "$0"; DOTENV_LINES="$1"; resolve_image; printf "%s|%s|%s" "$IMAGE_REPO" "$IMAGE_TAG" "$IMAGE"' "$driver" "$lines" 2>&1
+}
+check
+got="$(drv 'printf "%s" "$IMAGE"')"
+[ "$got" = 'ghcr.io/speckit-coder/coder:latest' ] || bad "IMAGE before the .env is read should be the default, got '$got'"
+check
+got="$(img '')"
+[ "$got" = 'ghcr.io/speckit-coder/coder|latest|ghcr.io/speckit-coder/coder:latest' ] || bad "resolve_image with nothing set: '$got'"
+check
+got="$(img "$(printf 'CODER_IMAGE=registry.example:5000/team/coder\nCODER_IMAGE_TAG=1.4.0')" CODER_IMAGE=session.example/coder CODER_IMAGE_TAG=9.9.9)"
+[ "$got" = 'registry.example:5000/team/coder|1.4.0|registry.example:5000/team/coder:1.4.0' ] || bad "resolve_image: the .env should win over the session, got '$got'"
+check
+got="$(img "$(printf 'CODER_IMAGE=\nCODER_IMAGE_TAG=')" CODER_IMAGE=session.example/coder CODER_IMAGE_TAG=cdh-0.9.1)"
+[ "$got" = 'session.example/coder|cdh-0.9.1|session.example/coder:cdh-0.9.1' ] || bad "resolve_image: empty .env values should fall through to the session, got '$got'"
+check
+got="$(img '' CODER_IMAGE_TAG=1.5.0)"
+[ "$got" = 'ghcr.io/speckit-coder/coder|1.5.0|ghcr.io/speckit-coder/coder:1.5.0' ] || bad "resolve_image: a session tag alone should keep the default repository, got '$got'"
+check
+got="$(img 'CODER_IMAGE=ghcr.io/speckit-coder/coder:1.4.0')" && bad "resolve_image accepted a CODER_IMAGE carrying a tag"
+case "$got" in *'repository only'*) ;; *) bad "a CODER_IMAGE carrying a tag was not explained: $got" ;; esac
+check
+img 'CODER_IMAGE_TAG=not a tag' >/dev/null && bad "resolve_image accepted CODER_IMAGE_TAG 'not a tag'"
+
+# A coder root for the runs below: CODER_REPO points at it, so its .env - and
+# nothing in the checkout or the calling shell - decides the image.
+proot="$tmp/pull-root"; mkdir -p "$proot"
+: > "$proot/docker-compose.yml"
+printf 'CODER_IMAGE_TAG=1.4.0\n' > "$proot/.env"
+check
+got="$(env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" CODER_REPO="$proot" "$BASH_BIN" -c 'source "$0"; load_dotenv; printf "%s" "$IMAGE"' "$driver")"
+[ "$got" = 'ghcr.io/speckit-coder/coder:1.4.0' ] || bad "load_dotenv did not resolve IMAGE from the .env: '$got'"
+
+# coder pull, coder pull --tag and coder rebuild, through a docker stub that
+# logs every call: what is pulled, and what is printed about it.
+phome="$tmp/pull-home"; mkdir -p "$phome"
+pull_run() { # coder_main arguments...
+    rm -f "$phome/docker.log"
+    env -i HOME="$phome" PATH="$BASE_PATH" CODER_REPO="$proot" "$BASH_BIN" -c '
+        source "$0"
+        docker() {
+            printf "%s\n" "$*" >> "$HOME/docker.log"
+            case "$1 ${2:-}" in
+                "version "*)    printf "27.0.0\n" ;;
+                "pull "*)       printf "pulled %s\n" "$2" ;;
+                "image inspect") printf "%s\n" "other.example/coder@sha256:beef ghcr.io/speckit-coder/coder@sha256:feed |1.4.0|0.9.1" ;;
+            esac
+        }
+        coder_main "$@"' "$driver" "$@"
+}
+pulled() { grep '^pull ' "$phome/docker.log" 2>/dev/null | tr '\n' ' '; }
+check
+out="$(pull_run pull 2>/dev/null)" || bad "coder pull failed"
+[ "$(pulled)" = 'pull ghcr.io/speckit-coder/coder:1.4.0 ' ] || bad "coder pull ran: '$(pulled)'"
+want='Image      ghcr.io/speckit-coder/coder:1.4.0
+Digest     sha256:feed
+Version    1.4.0
+CDH        0.9.1'
+[ "$out" = "$want" ] || { bad "coder pull printed:"; printf '%s\n' "$out" | sed 's/^/      /' >&2; }
+check
+err="$(pull_run pull --tag 2.0.0 2>&1 >/dev/null)" || bad "coder pull --tag failed"
+[ "$(pulled)" = 'pull ghcr.io/speckit-coder/coder:2.0.0 ' ] || bad "coder pull --tag 2.0.0 ran: '$(pulled)'"
+case "$err" in *'CODER_IMAGE_TAG=2.0.0'*) ;; *) bad "coder pull --tag did not say how to make new containers use the tag: $err" ;; esac
+check
+pull_run pull -Tag=2.1.0 >/dev/null 2>&1 || bad "coder pull -Tag=2.1.0 failed"
+[ "$(pulled)" = 'pull ghcr.io/speckit-coder/coder:2.1.0 ' ] || bad "coder pull -Tag=2.1.0 ran: '$(pulled)'"
+check
+err="$(pull_run rebuild 2>&1 >/dev/null)" || bad "coder rebuild failed"
+[ "$(pulled)" = 'pull ghcr.io/speckit-coder/coder:1.4.0 ' ] || bad "coder rebuild ran: '$(pulled)'"
+[ "$(printf '%s\n' "$err" | head -n 1)" = 'rebuild now pulls the published image; images are built by Coder-Build' ] ||
+    bad "coder rebuild did not open with its note: $(printf '%s\n' "$err" | head -n 1)"
+check
+grep -qE '^(build|buildx) ' "$phome/docker.log" && bad "coder rebuild still runs docker build"
+for o in --no-browser --pull --no-cache '--pac-version 1.2' '--codex-version 1.2' '--pwsh-version 7.5' --skip-smoke-test -NoCache; do
+    for c in pull rebuild; do
+        check
+        # shellcheck disable=SC2086
+        err="$(pull_run $c $o 2>&1)" && bad "coder $c $o succeeded"
+        case "$err" in *'Coder-Build'*) ;; *) bad "coder $c $o was not refused with a pointer to Coder-Build: $err" ;; esac
+        [ -z "$(pulled)" ] || bad "coder $c $o still pulled: $(pulled)"
+    done
+done
+check
+pull_run pull 1.4.0 >/dev/null 2>&1 && bad "coder pull took a bare argument"
+check
+pull_run pull --tag 'bad tag' >/dev/null 2>&1 && bad "coder pull --tag accepted 'bad tag'"
+
+# A container is created from IMAGE, pulled first when it is not here, and a
+# pull that fails names the image and the login a private package needs.
+ensure_run() { # inspect-status pull-status
+    rm -f "$phome/docker.log"
+    env -i HOME="$phome" PATH="$BASE_PATH" CODER_REPO="$proot" INSPECT="$1" PULL="$2" "$BASH_BIN" -c '
+        source "$0"
+        docker() {
+            printf "%s\n" "$*" >> "$HOME/docker.log"
+            case "$1 ${2:-}" in
+                "image inspect") return "$INSPECT" ;;
+                "pull "*)        return "$PULL" ;;
+            esac
+        }
+        load_dotenv; ensure_image; echo ensured' "$driver" 2>&1
+}
+check
+out="$(ensure_run 0 1)"
+[ "$out" = ensured ] && [ -z "$(pulled)" ] || bad "ensure_image pulled an image that is already here: $out / $(pulled)"
+check
+out="$(ensure_run 1 0)"
+case "$out" in *'Pulling ghcr.io/speckit-coder/coder:1.4.0 ...'*ensured) ;; *) bad "ensure_image did not pull a missing image: $out" ;; esac
+[ "$(pulled)" = 'pull ghcr.io/speckit-coder/coder:1.4.0 ' ] || bad "ensure_image ran: '$(pulled)'"
+check
+out="$(ensure_run 1 1)" && bad "ensure_image succeeded although the pull failed"
+case "$out" in *'could not pull ghcr.io/speckit-coder/coder:1.4.0'*'docker login ghcr.io'*) ;; *) bad "a failed pull did not name the image and docker login ghcr.io: $out" ;; esac
+case "$out" in *ensured*) bad "a failed pull went on to create the container" ;; esac
+check
+grep -qE '^ +absent\) +ensure_image$' "$driver" || bad "coder no longer pulls a missing image before it creates a container"
+check
+got="$(drv 'printf "%s %s %s %s" "$(image_registry ghcr.io/speckit-coder/coder)" "$(image_registry localhost:5000/coder)" "$(image_registry team/coder)" "$(image_registry coder)"')"
+[ "$got" = 'ghcr.io localhost:5000 docker.io docker.io' ] || bad "image_registry: $got"
+
+# The harness check warns only for an image BELOW CODER_AGENT_HARNESS, and its
+# advice is a pull, never a rebuild.
+harness_check() { # label want
+    env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" LABEL="$1" "$BASH_BIN" -c '
+        source "$0"; docker() { printf "%s\n" "$LABEL"; }
+        DOTENV_LINES="CODER_AGENT_HARNESS=$1"; check_image_harness' "$driver" "$2" 2>&1
+}
+check
+out="$(harness_check 3 4)"
+case "$out" in *'agent harness 3, below CODER_AGENT_HARNESS=4'*'coder pull; coder clean; coder start'*) ;; *) bad "an image below the harness level was not reported: $out" ;; esac
+case "$out" in *rebuild*|*Rebuild*) bad "the harness warning still advises a rebuild: $out" ;; esac
+check
+[ -z "$(harness_check 4 4)" ] || bad "an image at the harness level warned: $(harness_check 4 4)"
+check
+[ -z "$(harness_check 4 2)" ] || bad "an image above the harness level warned: $(harness_check 4 2)"
+check
+[ -z "$(harness_check '<no value>' 4)" ] || bad "an unlabelled image warned: $(harness_check '<no value>' 4)"
+
+# nukecoder's images: every tag of IMAGE's repository, untagged leftovers by
+# id, and the legacy local coder:* - nothing else.
+check
+got="$(env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
+    source "$0"
+    docker() { printf "%s\n" "ghcr.io/speckit-coder/coder|latest|1" "ghcr.io/speckit-coder/coder|1.4.0|2" "coder|latest|3" \
+                              "postgres|16|4" "ghcr.io/speckit-coder/coder|<none>|5" "ghcr.io/speckit-coder/coder-extra|latest|6" "coder|20260101|7"; }
+    coder_images' "$driver")"
+want='ghcr.io/speckit-coder/coder:latest|1
+ghcr.io/speckit-coder/coder:1.4.0|2
+coder:latest|3
+5|5
+coder:20260101|7'
+[ "$got" = "$want" ] || { bad "coder_images got:"; printf '%s\n' "$got" | sed 's/^/      /' >&2; }
+
+# The ancestor filter follows the resolved IMAGE, not a constant.
+check
+got="$(env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
+    source "$0"
+    docker() { printf "%s\n" "$*" >> "$HOME/ps.log"; }
+    mkdir -p "$HOME"; rm -f "$HOME/ps.log"; DOTENV_LINES=CODER_IMAGE_TAG=1.4.0; resolve_image; coder_containers
+    grep -o "ancestor=[^ ]*" "$HOME/ps.log"' "$driver")"
+[ "$got" = 'ancestor=ghcr.io/speckit-coder/coder:1.4.0' ] || bad "coder_containers filtered on '$got'"
+
+# Nothing builds any more, and nothing tells the user to.
+check
+hits="$(grep -nE 'docker build|--build-arg|DOCKER_BUILDKIT|Dockerfile|coder rebuild;|coder_build' "$driver" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+[ -z "$hits" ] || bad "the driver still builds or advises a build: $hits"
+check
+got="$(drv 'usage_coder' 2>/dev/null)"
+case "$got" in *'pull [--tag T]'*) ;; *) bad "coder --help does not list pull [--tag T]" ;; esac
+case "$got" in *--no-cache*|*--pac-version*|*' coder rebuild '*) bad "coder --help still lists build options or the rebuild first step" ;; esac
+check
+drv 'is_command pull && is_command rebuild' || bad "pull and rebuild are not both commands"
+
+# The coder root: docker-compose.yml, and in strict mode .coder-root too.
+mkdir -p "$tmp/roots/plain" "$tmp/roots/marked" "$tmp/roots/none"
+: > "$tmp/roots/plain/docker-compose.yml"
+: > "$tmp/roots/marked/docker-compose.yml"; : > "$tmp/roots/marked/.coder-root"
+check
+got="$(drv 'for d in plain marked none; do r=; is_coder_root "$1/$d" && r="${r}loose"; is_coder_root "$1/$d" strict && r="${r}strict"; printf "%s:%s " "$d" "${r:--}"; done' "$tmp/roots")"
+[ "$got" = 'plain:loose marked:loosestrict none:- ' ] || bad "is_coder_root: $got"
+check
+out="$(env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" CODER_REPO="$tmp/roots/none" "$BASH_BIN" -c 'source "$0"; resolve_coder_root' "$driver" 2>&1)" &&
+    bad "resolve_coder_root accepted a CODER_REPO without docker-compose.yml"
+case "$out" in *'CODER_REPO'*'docker-compose.yml'*) ;; *) bad "a bad CODER_REPO was not explained: $out" ;; esac
+case "$out" in *Dockerfile*) bad "the CODER_REPO error still talks about a Dockerfile: $out" ;; esac
+check
+got="$(env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" CODER_REPO="$tmp/roots/plain" "$BASH_BIN" -c 'source "$0"; printf "%s|%s" "$(resolve_coder_root)" "$(dotenv_path)"' "$driver")"
+[ "$got" = "$tmp/roots/plain|$tmp/roots/plain/.env" ] || bad "CODER_REPO at a coder root resolved '$got'"
+
 # ------------------------------------------------------------------ install ---
 version="$(sed -n "s/^CODER_VERSION='\([^']*\)'.*/\1/p" "$driver" | head -n 1)"
 
@@ -617,97 +850,42 @@ check
 out="$(install_as "$home" /bin/bash 2>&1)" || bad "install-linux.sh failed: $(printf '%s' "$out" | tail -n 5)"
 
 check
-for f in bin/coder Dockerfile .dockerignore .env.example .coder-install.json; do
+for f in bin/coder docker-compose.yml .env.example .coder-root .coder-install.json; do
     [ -f "$root/$f" ] || bad "the install has no $f"
 done
 [ -x "$root/bin/coder" ] || bad "the installed bin/coder is not executable"
 grep -q '"platform": "linux"' "$root/.coder-install.json" || bad "the install marker does not say platform linux"
 
+# Exactly those: the image is pulled, so nothing a build needs travels.
+installed_files() { (cd "$1" 2>/dev/null && find . -type f | sed 's|^\./||' | LC_ALL=C sort | tr '\n' ' '); }
+payload_want='.coder-install.json .coder-root .env.example bin/coder docker-compose.yml '
 check
-n=0
-copies_vision=0
-while read -r src; do
-    n=$((n + 1))
-    [ -e "$root/$src" ] || bad "the installed build context lacks $src"
-    if [ "$src" = vision/ ]; then copies_vision=1; fi
-done < <(awk '/^[[:space:]]*COPY[[:space:]]/ {
-            if ($0 ~ /--from=/) next
-            k = 0
-            for (i = 2; i <= NF; i++) if ($i !~ /^--/) w[++k] = $i
-            for (i = 1; i < k; i++) print w[i]
-            delete w
-         }' "$root/Dockerfile")
-[ "$n" -ge 10 ] || bad "found only $n COPY sources - suspect the parser before the Dockerfile"
-[ "$copies_vision" = 1 ] || bad "the Dockerfile no longer COPYs vision/ from the build context, so the check above no longer covers it"
-
-# Vision ships as sources: its dependencies and build output are rebuilt in the image. A checkout that
-# has been built and tested carries that output and a fresh one does not, so the install of the real
-# checkout cannot show that the installer leaves it behind; a seeded copy of the payload can.
-vision_build_dirs='node_modules dist .turbo test-results playwright-report'
-vision_leaks() { # folder: every build-output directory under it
-    find "$1" \( -name node_modules -o -name dist -o -name .turbo -o -name test-results -o -name playwright-report \) -type d 2>/dev/null
-}
+got="$(installed_files "$root")"
+[ "$got" = "$payload_want" ] || bad "the install carries '$got', expected '$payload_want'"
 
 check
-for f in package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc; do
-    [ -f "$root/vision/$f" ] || bad "the install has no vision/$f"
-done
-[ -x "$root/vision/bin/vision" ] || bad "the installed vision/bin/vision is not executable"
-if command -v git >/dev/null 2>&1 && git -c safe.directory='*' -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    while IFS= read -r -d '' f; do
-        [ -f "$repo/$f" ] || continue
-        [ -f "$root/$f" ] || bad "the install lacks $f, which the checkout tracks"
-    done < <(git -c safe.directory='*' -C "$repo" ls-files -z vision)
-fi
-check
-leaks="$(vision_leaks "$root/vision")"
-[ -z "$leaks" ] || bad "the install carries Vision build output: $(printf '%s' "$leaks" | tr '\n' ' ')"
+case "$out" in *'coder pull'*) ;; *) bad "the installer's closing text does not mention coder pull" ;; esac
+case "$out" in *'coder rebuild'*) bad "the installer's closing text still says coder rebuild" ;; esac
 
+# A checkout that still holds the old build inputs - a Dockerfile, dep/docker,
+# vision, a shipped coder-harness - installs without any of them.
 seeded="$tmp/seeded"
-mkdir -p "$seeded/dep/linux/bin" "$seeded/dep/docker" "$seeded/vision/bin" "$seeded/vision/apps/server/src" \
-    "$seeded/vision/apps/web/src" "$seeded/vision/apps/web/test-results" "$seeded/vision/apps/web/.turbo" \
-    "$seeded/vision/apps/server/dist" "$seeded/vision/apps/server/node_modules/.bin" "$seeded/vision/node_modules/left-pad" \
-    "$seeded/vision/packages/models/dist" "$seeded/vision/tooling/e2e/playwright-report" "$seeded/vision/.turbo"
+mkdir -p "$seeded/dep/linux/bin" "$seeded/dep/docker" "$seeded/vision" "$seeded/coder-harness"
 cp "$installer" "$seeded/"
 cp "$driver" "$seeded/dep/linux/bin/coder"
-cp "$repo/Dockerfile" "$repo/.dockerignore" "$repo/.env.example" "$seeded/"
-printf 'x\n' > "$seeded/dep/docker/entrypoint.sh"
-printf '{}\n' > "$seeded/vision/package.json"
-printf 'engine-strict=true\n' > "$seeded/vision/.npmrc"
-printf '#!/bin/sh\n' > "$seeded/vision/bin/vision"
-chmod +x "$seeded/vision/bin/vision"
-printf 'export {};\n' > "$seeded/vision/apps/server/src/main.ts"
-printf 'export {};\n' > "$seeded/vision/apps/web/src/distribution.ts"
-for f in apps/web/test-results/.last-run.json apps/web/.turbo/turbo-build.log apps/server/dist/main.js \
-         apps/server/node_modules/.bin/tsc node_modules/left-pad/index.js packages/models/dist/index.js \
-         tooling/e2e/playwright-report/index.html .turbo/cache.json; do
-    printf 'x\n' > "$seeded/vision/$f"
+cp "$repo/docker-compose.yml" "$repo/.env.example" "$repo/.coder-root" "$seeded/"
+for f in Dockerfile .dockerignore dep/docker/entrypoint.sh vision/package.json coder-harness/index.html; do
+    printf 'x\n' > "$seeded/$f"
 done
-check
-leaks="$(vision_leaks "$seeded/vision")"
-for n in $vision_build_dirs; do
-    case "$leaks" in */"$n"*) ;; *) bad "vision_leaks does not see a $n directory that the seeded checkout holds, so the check above proves nothing about it" ;; esac
-done
-
 check
 seeded_home="$tmp/home-seeded"; mkdir -p "$seeded_home"
-out="$(env -i HOME="$seeded_home" PATH="$BASE_PATH" SHELL=/bin/bash TERM=dumb \
-    "$BASH_BIN" "$seeded/install-linux.sh" 2>&1)" || bad "installing the seeded checkout failed: $(printf '%s' "$out" | tail -n 5)"
-got="$(cd "$seeded_home/.local/share/posh-codeWrapper/$version/vision" 2>/dev/null && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"
-want=".npmrc
-apps/server/src/main.ts
-apps/web/src/distribution.ts
-bin/vision
-package.json"
-[ "$got" = "$want" ] || bad "a checkout holding build output installed vision/ as: $(printf '%s' "$got" | tr '\n' ' '), expected only its sources"
+sout="$(env -i HOME="$seeded_home" PATH="$BASE_PATH" SHELL=/bin/bash TERM=dumb \
+    "$BASH_BIN" "$seeded/install-linux.sh" 2>&1)" || bad "installing the seeded checkout failed: $(printf '%s' "$sout" | tail -n 5)"
+got="$(installed_files "$seeded_home/.local/share/posh-codeWrapper/$version")"
+[ "$got" = "$payload_want" ] || bad "a checkout holding build inputs installed '$got', expected '$payload_want'"
 
 check
-for n in $vision_build_dirs; do
-    grep -qxF "**/$n/" "$repo/.dockerignore" || bad ".dockerignore does not exclude **/$n/, so a build from a checkout would send it to the daemon"
-done
-
-check
-for f in .env dep/linux dep/macos dep/windows dep/scripts install-linux.sh install-macos.sh install-windows.ps1 README.md AGENTS.md docs; do
+for f in .env dep Dockerfile .dockerignore vision coder-harness install-linux.sh install-macos.sh install-windows.ps1 README.md AGENTS.md docs; do
     [ -e "$root/$f" ] && bad "the install carries $f"
 done
 
@@ -759,7 +937,7 @@ got="$(env -i HOME="$home" PATH="$BASE_PATH" TERM=dumb "$BASH_BIN" -ic 'command 
 check
 layout() { # script
     (cd "$tmp/elsewhere" && env -i HOME="$home" PATH="$BASE_PATH" "$BASH_BIN" -c \
-        'source "$0"; printf "%s|%s" "$(resolve_build_root)" "$(dotenv_path)"' "$1")
+        'source "$0"; printf "%s|%s" "$(resolve_coder_root)" "$(dotenv_path)"' "$1")
 }
 got="$(layout "$home/.local/bin/coder")"
 [ "$got" = "$root|$state/.env" ] || bad "the installed copy resolved '$got', expected '$root|$state/.env'"

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    First-run setup: check Docker, write .env, make an SSH key, build, start.
+    First-run setup: check Docker, make an SSH key, write .env, pull the image.
 
 .DESCRIPTION
     The one command a new developer runs. Everything it does is idempotent, so
@@ -9,13 +9,15 @@
 
 .EXAMPLE
     ./dep/scripts/bootstrap.ps1
-    ./dep/scripts/bootstrap.ps1 -NoBrowser    # ~600MB lighter image
-    ./dep/scripts/bootstrap.ps1 -SkipBuild    # just set up .env and the key
+    ./dep/scripts/bootstrap.ps1 -SkipPull     # just set up .env and the key
+
+    The image is published by Coder-Build; this pulls <CODER_IMAGE>:<CODER_IMAGE_TAG>
+    as the .env names it, through the module's own `coder pull`.
 #>
 [CmdletBinding()]
 param(
-    [switch]$NoBrowser,
-    [switch]$SkipBuild
+    # -SkipBuild is the old name, from when this step built the image locally.
+    [Alias('SkipBuild')][switch]$SkipPull
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,7 +79,6 @@ try {
 
     [void](Set-EnvLine 'CODER_AUTHORIZED_KEYS' $pub)
     Say 'CODER_AUTHORIZED_KEYS set from your public key'
-    if ($NoBrowser) { [void](Set-EnvLine 'WITH_BROWSER' '0') }
 
     function Get-EnvLine {
         param([string]$Key)
@@ -114,12 +115,19 @@ try {
     Set-Content -Path $envPath -Value $lines -Encoding UTF8
     Good ".env written ($envPath)"
 
-    if (-not $SkipBuild) {
-        Step 'build'
-        $buildArgs = @{ }
-        if ($NoBrowser) { $buildArgs['NoBrowser'] = $true }
-        & "$PSScriptRoot/build.ps1" @buildArgs
-        if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+    if (-not $SkipPull) {
+        Step 'pull'
+        # The module from THIS checkout, so the pull reads the .env just
+        # written (the current directory is the checkout, which is the coder
+        # root it resolves) with the same image resolution `coder` uses.
+        $savedSplash = $env:CODER_NO_SPLASH
+        try {
+            $env:CODER_NO_SPLASH = '1'
+            $module = Import-Module (Join-Path $repo 'dep/windows/posh-codeWrapper/posh-codeWrapper.psd1') -Force -PassThru
+        } finally {
+            $env:CODER_NO_SPLASH = $savedSplash
+        }
+        & $module { Invoke-CoderPull }
     }
 
     Step 'next'

@@ -1,39 +1,34 @@
 <#
 .SYNOPSIS
-    Static checks, then container checks. Run before pushing.
+    Host-side checks for the Coder install-and-run repository. Run before pushing.
 
 .DESCRIPTION
-    Two halves that fail independently:
+    Everything here runs on the host and needs no Docker daemon and no image:
+    every docker call the module makes is replaced by a stand-in that records
+    its arguments. It parses every PowerShell file, validates the manifest,
+    runs PSScriptAnalyzer when it is installed, drives the module's pure
+    helpers and its commands against the stand-in (image resolution, pull and
+    the rebuild alias, auto-pull on create, the harness warning, nukecoder's
+    scope), stages install-windows.ps1 into a scratch folder, bash -n's the
+    shell drivers, and runs dep/scripts/check-macos-host.sh and
+    check-linux-host.sh where bash exists.
 
-      Static   - parses every PowerShell file, validates the manifest, runs
-                 PSScriptAnalyzer, bash -n over every shell script, and jq over
-                 every JSON config. Needs no Docker and no container.
-
-      Container- builds the image if asked, then runs coder-doctor inside it in
-                 a LOGIN shell, a stand-in gateway turn through the real
-                 Codex, plus `codex exec` round-trips through genai and
-                 through a local slot when each is configured. Skipped
-                 automatically when Docker is absent.
+    The image itself is built and tested in the Coder-Build repository, which
+    has its own dep/scripts/test.ps1 for that.
 
 .EXAMPLE
-    ./dep/scripts/test.ps1              # static checks, plus container checks if Docker is up
-    ./dep/scripts/test.ps1 -StaticOnly  # no Docker needed
-    ./dep/scripts/test.ps1 -Build       # build the image first
+    ./dep/scripts/test.ps1
 #>
 [CmdletBinding()]
-param(
-    [switch]$StaticOnly,
-    [switch]$Build,
-    [string]$Tag = 'coder:latest'
-)
+param()
 
 $ErrorActionPreference = 'Stop'
 # Two levels up: this file is dep/scripts/test.ps1, and every path below is
-# written from the repository root, where the Dockerfile and compose file are.
+# written from the repository root, where docker-compose.yml and .coder-root are.
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 Push-Location $repo
 
-# The module lives in dep/windows/, not beside the Dockerfile. One copy of the
+# The module lives in dep/windows/, not at the root. One copy of the
 # path, so the next move is a one-line change here. Absolute, because
 # Import-Module reads 'dep/windows/...' - a relative path with no leading ./ -
 # as a module NAME and searches PSModulePath for it (measured: "no valid module
@@ -68,20 +63,6 @@ function Test-Step {
     }
 }
 
-# Every build-context path a Dockerfile COPYs, one per source. Stage-to-stage
-# copies (--from=) name paths in another image and are skipped; other flags
-# (--chown, --chmod) are dropped; the last word is the destination.
-function Get-DockerfileCopySource {
-    param([string]$Dockerfile)
-    foreach ($line in Get-Content -LiteralPath $Dockerfile) {
-        if ($line -notmatch '^\s*COPY\s+(.*)$') { continue }
-        $words = @($Matches[1] -split '\s+' | Where-Object { $_ })
-        if ($words | Where-Object { $_ -like '--from=*' }) { continue }
-        $words = @($words | Where-Object { $_ -notlike '--*' })
-        if ($words.Count -ge 2) { $words[0..($words.Count - 2)] }
-    }
-}
-
 # install-windows.ps1 writes to a modules folder and to the per-user .env, and the
 # module decides its .env path from LOCALAPPDATA at import. Both therefore run
 # in a child pwsh with LOCALAPPDATA pointed at scratch, so nothing either of
@@ -94,6 +75,7 @@ function Invoke-ScratchInstall {
         $out = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $Installer `
                  -Destination $Destination 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { throw "install-windows.ps1 exited $LASTEXITCODE`n$out" }
+        $out
     } finally {
         $env:LOCALAPPDATA = $saved
     }
@@ -102,45 +84,6 @@ function Invoke-ScratchInstall {
 function New-ScratchDir {
     $d = Join-Path ([IO.Path]::GetTempPath()) "coder-test-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
     (New-Item -ItemType Directory -Force -Path $d).FullName
-}
-
-# Vision ships as sources: its dependencies and build output are rebuilt in the image. A checkout
-# that has been built and tested carries that output and a fresh one does not, so an install of the
-# real checkout cannot show that the installer leaves it behind; an install of a seeded copy can.
-$visionBuildDirs = @('node_modules', 'dist', '.turbo', 'test-results', 'playwright-report')
-
-function Get-VisionBuildOutput {
-    param([string]$Folder)
-    @(Get-ChildItem -LiteralPath $Folder -Recurse -Force -Directory -ErrorAction SilentlyContinue |
-      Where-Object { $visionBuildDirs -contains $_.Name } | ForEach-Object { $_.FullName })
-}
-
-function New-SeededVisionCheckout {
-    param([string]$Folder)
-    foreach ($d in 'dep/windows/posh-codeWrapper', 'dep/docker', 'dep/scripts', 'vision/bin', 'vision/apps/server/src',
-                   'vision/apps/web/src', 'vision/apps/web/test-results', 'vision/apps/web/.turbo',
-                   'vision/apps/server/dist', 'vision/apps/server/node_modules/.bin', 'vision/node_modules/left-pad',
-                   'vision/packages/models/dist', 'vision/tooling/e2e/playwright-report', 'vision/.turbo') {
-        $null = New-Item -ItemType Directory -Force -Path (Join-Path $Folder $d)
-    }
-    Copy-Item -LiteralPath (Join-Path $repo 'install-windows.ps1') -Destination $Folder
-    foreach ($f in 'Dockerfile', '.dockerignore', '.env.example', 'dep/scripts/build.ps1') {
-        Copy-Item -LiteralPath (Join-Path $repo $f) -Destination (Join-Path $Folder $f)
-    }
-    foreach ($f in Get-ChildItem -LiteralPath $moduleDir -File -Filter 'posh-codeWrapper.*') {
-        Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $Folder 'dep/windows/posh-codeWrapper')
-    }
-    Set-Content -LiteralPath (Join-Path $Folder 'dep/docker/entrypoint.sh') -Value 'x'
-    Set-Content -LiteralPath (Join-Path $Folder 'vision/package.json') -Value '{}'
-    Set-Content -LiteralPath (Join-Path $Folder 'vision/.npmrc') -Value 'engine-strict=true'
-    Set-Content -LiteralPath (Join-Path $Folder 'vision/bin/vision') -Value '#!/bin/sh'
-    Set-Content -LiteralPath (Join-Path $Folder 'vision/apps/server/src/main.ts') -Value 'export {};'
-    Set-Content -LiteralPath (Join-Path $Folder 'vision/apps/web/src/distribution.ts') -Value 'export {};'
-    foreach ($f in 'apps/web/test-results/.last-run.json', 'apps/web/.turbo/turbo-build.log', 'apps/server/dist/main.js',
-                   'apps/server/node_modules/.bin/tsc', 'node_modules/left-pad/index.js', 'packages/models/dist/index.js',
-                   'tooling/e2e/playwright-report/index.html', '.turbo/cache.json') {
-        Set-Content -LiteralPath (Join-Path $Folder "vision/$f") -Value 'x'
-    }
 }
 
 try {
@@ -174,7 +117,7 @@ try {
 
     Test-Step 'the import splash names its commands and can be silenced' {
         # The splash is the module's only onboarding surface: for a first-time
-        # user it is where `coder rebuild` comes from. A rename in Invoke-Coder
+        # user it is where `coder pull` comes from. A rename in Invoke-Coder
         # that forgets it would leave the greeting advertising a command that no
         # longer exists, and nothing else here would notice.
         #
@@ -187,10 +130,11 @@ try {
         # deliberately non-pipeline cmdlet testable at all.
         $text = (& $m { Show-CoderSplash } 6>&1 | ForEach-Object { [string]$_ }) -join "`n"
 
-        foreach ($want in @('8888888888', 'coder rebuild', 'killcoder -Remove',
+        foreach ($want in @('8888888888', 'coder pull', 'killcoder -Remove',
                             'FIRST TIME HERE', 'coder list')) {
             if ($text -notlike "*$want*") { throw "the splash never mentions '$want'" }
         }
+        if ($text -match 'rebuild|build the') { throw 'the splash still talks about building the image' }
         # The wordmark is stored base64, so a truncated entry is a silent
         # fallback to the compact form rather than a visible error. Pin the
         # decode: every row back, and one colour per row.
@@ -302,7 +246,7 @@ try {
         # Pinned because the divergence is invisible from the outside and
         # reverting it silently re-creates the bug it was made for: a stale
         # `$env:CODER_POSH_THEME` beat a .env that said something else through
-        # a rebuild and a fresh container, and no warning anywhere fired,
+        # a new image and a fresh container, and no warning anywhere fired,
         # because Show-CoderEnvDrift compares against this very function.
         #
         # ALL THREE variables this block asserts on are cleared first, not just
@@ -500,7 +444,7 @@ try {
 
     Test-Step 'CODER_AGENT_HARNESS resolves like the other .env settings' {
         # .env over the session, 1 when set nowhere, and anything but 1-4
-        # refused before it reaches a build or a container.
+        # refused before it reaches a container.
         $m = Get-Module posh-codeWrapper
         $h = { param($d) & $m { param($d) Get-CoderAgentHarness -DotEnv $d } $d }
         $saved = $env:CODER_AGENT_HARNESS
@@ -546,15 +490,13 @@ try {
         if (($shuffled -join '|') -ne '/x|/y|/z') { throw "Get-CoderAgentMount filters on position, not the level tag, got: $($shuffled -join ', ')" }
     }
 
+
     Test-Step 'the wrappers no longer know about Continue' {
         $valid = (Get-Command Invoke-Coder).Parameters['Command'].Attributes |
                  Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } |
                  Select-Object -ExpandProperty ValidValues
         foreach ($c in 'cn', 'seed-config') {
             if ($valid -contains $c) { throw "Invoke-Coder still accepts '$c'" }
-        }
-        foreach ($cmd in (& (Get-Module posh-codeWrapper) { Get-Command Invoke-CoderBuild }), (Get-Command (Join-Path $PSScriptRoot 'build.ps1'))) {
-            if ($cmd.Parameters.ContainsKey('ContinueVersion')) { throw "$($cmd.Name) still has -ContinueVersion" }
         }
         $meta = Import-PowerShellDataFile $manifest
         $declared = @($meta.Description) + @($meta.PrivateData.PSData.Tags)
@@ -962,14 +904,334 @@ try {
         if ($got -cne $wantPw) { throw "coder pwsh sent bash [$got], expected [$wantPw]" }
     }
 
+
+    Test-Step 'the image resolves from CODER_IMAGE and CODER_IMAGE_TAG like the other settings' {
+        # The image is <CODER_IMAGE>:<CODER_IMAGE_TAG>: the .env, then the
+        # session, then what Coder-Build publishes. docker-compose.yml spells
+        # the same defaults, and the two must not drift.
+        $m = Get-Module posh-codeWrapper
+        $img = { param($d, $t) & $m { param($d, $t) Resolve-CoderImage -DotEnv $d -Tag $t } $d $t }
+        $saved = @{ Image = $env:CODER_IMAGE; Tag = $env:CODER_IMAGE_TAG }
+        try {
+            $env:CODER_IMAGE = $null
+            $env:CODER_IMAGE_TAG = $null
+            $got = & $img @{} $null
+            if ($got -ne 'ghcr.io/speckit-coder/coder:latest') { throw "set nowhere resolved to '$got'" }
+            $env:CODER_IMAGE = 'registry.example.test/team/coder'
+            $env:CODER_IMAGE_TAG = '1.2.0'
+            $got = & $img @{} $null
+            if ($got -ne 'registry.example.test/team/coder:1.2.0') { throw "the session did not decide: '$got'" }
+            $got = & $img @{ CODER_IMAGE = 'ghcr.io/acme/coder'; CODER_IMAGE_TAG = '1.4.0' } $null
+            if ($got -ne 'ghcr.io/acme/coder:1.4.0') { throw ".env did not win over the session: '$got'" }
+            $got = & $img @{ CODER_IMAGE = ''; CODER_IMAGE_TAG = '' } $null
+            if ($got -ne 'registry.example.test/team/coder:1.2.0') { throw "empty .env values did not fall through: '$got'" }
+            $got = & $img @{ CODER_IMAGE_TAG = '1.4.0' } 'cdh-0.9.1'
+            if ($got -ne 'registry.example.test/team/coder:cdh-0.9.1') { throw "-Tag did not replace CODER_IMAGE_TAG: '$got'" }
+            $threw = $false
+            try { & $img @{ CODER_IMAGE_TAG = 'bad tag' } $null | Out-Null } catch { $threw = $true }
+            if (-not $threw) { throw 'accepted a tag with a space in it' }
+            $threw = $false
+            try { & $img @{ CODER_IMAGE = 'ghcr.io/acme/coder:1.0' } $null | Out-Null } catch { $threw = $true }
+            if (-not $threw) { throw 'accepted a CODER_IMAGE that carries its own tag' }
+        } finally {
+            $env:CODER_IMAGE = $saved.Image
+            $env:CODER_IMAGE_TAG = $saved.Tag
+        }
+
+        foreach ($case in @(@('ghcr.io/speckit-coder/coder:latest', 'ghcr.io/speckit-coder/coder'),
+                            @('localhost:5000/coder:1.0', 'localhost:5000/coder'),
+                            @('localhost:5000/coder', 'localhost:5000/coder'),
+                            @('coder:latest', 'coder'))) {
+            $got = & $m { param($r) Get-CoderImageRepository -Reference $r } $case[0]
+            if ($got -ne $case[1]) { throw "the repository of '$($case[0])' read as '$got'" }
+        }
+        foreach ($case in @(@('ghcr.io/speckit-coder/coder:latest', 'ghcr.io'), @('localhost:5000/coder:1.0', 'localhost:5000'),
+                            @('acme/coder:1', 'docker.io'), @('coder:latest', 'docker.io'))) {
+            $got = & $m { param($r) Get-CoderImageRegistry -Reference $r } $case[0]
+            if ($got -ne $case[1]) { throw "the registry of '$($case[0])' read as '$got'" }
+        }
+
+        $src = Get-Content -Raw -LiteralPath (Join-Path $moduleDir 'posh-codeWrapper.psm1')
+        if ($src -match "'coder:latest'") { throw "the module still names 'coder:latest'" }
+        $example = Get-Content -Raw -LiteralPath (Join-Path $repo '.env.example')
+        foreach ($v in 'CODER_IMAGE', 'CODER_IMAGE_TAG') {
+            if ($example -notmatch "(?m)^#?\s*$v=") { throw ".env.example does not document $v" }
+        }
+        $compose = Get-Content -Raw -LiteralPath (Join-Path $repo 'docker-compose.yml')
+        $want = & $m { "`${CODER_IMAGE:-$script:DefaultImage}:`${CODER_IMAGE_TAG:-$script:DefaultImageTag}" }
+        if (-not $compose.Contains($want)) { throw "docker-compose.yml does not use the image $want" }
+        if ($compose -match '(?m)^\s+build:') { throw 'docker-compose.yml still has a build section' }
+    }
+
+    Test-Step 'the coder root is docker-compose.yml plus .coder-root, and CODER_REPO must point at one' {
+        # Its only job now is finding the .env. -Strict wants the marker, so an
+        # unrelated project with a compose file of its own is not mistaken for
+        # this checkout; CODER_REPO needs only the compose file.
+        $m = Get-Module posh-codeWrapper
+        foreach ($f in 'docker-compose.yml', '.coder-root') {
+            if (-not (Test-Path -LiteralPath (Join-Path $repo $f))) { throw "the checkout has no $f" }
+        }
+        $tmp = New-ScratchDir
+        try {
+            $plain  = Join-Path $tmp 'plain'
+            $marked = Join-Path $tmp 'marked'
+            $none   = Join-Path $tmp 'none'
+            $null = New-Item -ItemType Directory -Force -Path $plain, $marked, $none
+            Set-Content -LiteralPath (Join-Path $plain 'docker-compose.yml') -Value 'services: {}'
+            Set-Content -LiteralPath (Join-Path $marked 'docker-compose.yml') -Value 'services: {}'
+            Set-Content -LiteralPath (Join-Path $marked '.coder-root') -Value 'marker'
+            $r = & $m {
+                param($Plain, $Marked, $None)
+                $saved = $env:CODER_REPO
+                try {
+                    $o = [ordered]@{
+                        Marker       = $script:RootMarker
+                        PlainLoose   = Test-CoderRoot $Plain
+                        PlainStrict  = Test-CoderRoot $Plain -Strict
+                        MarkedStrict = Test-CoderRoot $Marked -Strict
+                        NoneLoose    = Test-CoderRoot $None
+                    }
+                    $env:CODER_REPO = $Marked
+                    $o.Override = Resolve-CoderRoot
+                    $o.DotEnv   = Get-CoderDotEnvPath
+                    $env:CODER_REPO = $None
+                    $o.Bad = try { Resolve-CoderRoot; '(no error)' } catch { $_.Exception.Message }
+                    $o.Old = @(Get-Command Resolve-CoderBuildRoot, Test-CoderBuildRoot, Invoke-CoderBuild -ErrorAction SilentlyContinue).Count
+                    [pscustomobject]$o
+                } finally { $env:CODER_REPO = $saved }
+            } $plain $marked $none
+        } finally {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $norm = { param($p) [IO.Path]::GetFullPath("$p").TrimEnd('\', '/') }
+        if ($r.Marker -ne '.coder-root') { throw "the root marker is '$($r.Marker)'" }
+        if (-not $r.PlainLoose -or $r.PlainStrict) { throw 'a compose file alone should be a root, but not a strict one' }
+        if (-not $r.MarkedStrict) { throw 'docker-compose.yml plus .coder-root is not a strict root' }
+        if ($r.NoneLoose) { throw 'a folder with no docker-compose.yml was taken for a root' }
+        if ((& $norm $r.Override) -ne (& $norm $marked)) { throw "CODER_REPO did not win: $($r.Override)" }
+        if ((& $norm $r.DotEnv) -ne (& $norm (Join-Path $marked '.env'))) { throw "CODER_REPO's .env was not the one read: $($r.DotEnv)" }
+        if ($r.Bad -notlike '*CODER_REPO*not a Coder root*') { throw "a CODER_REPO without docker-compose.yml was not refused: $($r.Bad)" }
+        if ($r.Old) { throw 'the build-root functions or Invoke-CoderBuild are still defined' }
+        $src = Get-Content -Raw -LiteralPath (Join-Path $moduleDir 'posh-codeWrapper.psm1')
+        if ($src -match 'BuildRoot|build\.ps1|Dockerfile') { throw 'the module still talks about build roots, build.ps1 or a Dockerfile' }
+    }
+
+    Test-Step 'coder pull fetches the resolved image and reports it, and rebuild is an alias that says so' {
+        $m = Get-Module posh-codeWrapper
+        $tmp = New-ScratchDir
+        try {
+            # A root with no .env, so the real checkout's settings cannot decide the image.
+            Set-Content -LiteralPath (Join-Path $tmp 'docker-compose.yml') -Value 'services: {}'
+            $r = & $m {
+                param($Root, $Scratch)
+                $saved = @{ Image = $env:CODER_IMAGE; Tag = $env:CODER_IMAGE_TAG; Repo = $env:CODER_REPO }
+                $script:CoderTestCalls = [System.Collections.Generic.List[string]]::new()
+                function script:docker {
+                    Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
+                    $script:CoderTestCalls.Add(($args -join ' '))
+                    if ($args -contains '{{json .RepoDigests}}') { '["ghcr.io/acme/coder@sha256:0123abcd"]' }
+                    elseif ($args -contains '{{json .Config.Labels}}') {
+                        '{"coder.harness":"4","org.opencontainers.image.version":"1.4.0","coder.cdh.version":"0.9.1"}'
+                    }
+                }
+                $run = {
+                    param([scriptblock]$Call)
+                    $script:CoderTestCalls.Clear()
+                    $text = try { (& $Call 6>&1 | ForEach-Object { "$_" }) -join "`n" } catch { "THREW: $($_.Exception.Message)" }
+                    [pscustomobject]@{ Text = $text; Calls = @($script:CoderTestCalls) }
+                }
+                try {
+                    $env:CODER_REPO = $Scratch
+                    $env:CODER_IMAGE = 'ghcr.io/acme/coder'
+                    $env:CODER_IMAGE_TAG = $null
+                    [pscustomobject]@{
+                        Pull    = & $run { Invoke-Coder pull -Path $Root }
+                        Tagged  = & $run { Invoke-Coder pull -Tag 1.4.0 -Path $Root }
+                        Word    = & $run { Invoke-Coder pull 1.3.0 -Path $Root }
+                        Rebuild = & $run { Invoke-Coder rebuild -Path $Root }
+                        NoCache = & $run { Invoke-Coder rebuild -NoCache -Path $Root }
+                        Harness = & $run { Invoke-Coder rebuild -AgentHarness 4 -Path $Root }
+                        Dashed  = & $run { Invoke-Coder pull '--no-cache' -Path $Root }
+                        Direct  = & $run { Invoke-CoderPull -Tag cdh-0.9.1 }
+                    }
+                } finally {
+                    Remove-Item Function:\docker -ErrorAction SilentlyContinue
+                    Remove-Variable -Name CoderTestCalls -Scope Script -ErrorAction SilentlyContinue
+                    $env:CODER_IMAGE = $saved.Image
+                    $env:CODER_IMAGE_TAG = $saved.Tag
+                    $env:CODER_REPO = $saved.Repo
+                }
+            } $repo $tmp
+        } finally {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        foreach ($case in @(@('Pull', 'ghcr.io/acme/coder:latest'), @('Tagged', 'ghcr.io/acme/coder:1.4.0'),
+                            @('Word', 'ghcr.io/acme/coder:1.3.0'), @('Rebuild', 'ghcr.io/acme/coder:latest'),
+                            @('Direct', 'ghcr.io/acme/coder:cdh-0.9.1'))) {
+            $got = $r.($case[0])
+            if ($got.Text -like 'THREW:*') { throw "$($case[0]): $($got.Text)" }
+            if ($got.Calls -notcontains "pull $($case[1])") { throw "$($case[0]) did not docker pull $($case[1]): $($got.Calls -join ' || ')" }
+            if ($got.Calls | Where-Object { $_ -like 'build*' -or $_ -like 'buildx*' }) { throw "$($case[0]) ran a docker build" }
+            if ($got.Text -notlike "*Pulling $($case[1])*") { throw "$($case[0]) did not say what it pulls: $($got.Text)" }
+        }
+        foreach ($want in 'sha256:0123abcd', 'version: 1.4.0', 'cdh:     0.9.1') {
+            if ($r.Pull.Text -notlike "*$want*") { throw "coder pull did not report '$want': $($r.Pull.Text)" }
+        }
+        if ($r.Rebuild.Text -notlike '*rebuild now pulls the published image; images are built by Coder-Build*') {
+            throw "coder rebuild did not print its note: $($r.Rebuild.Text)"
+        }
+        if ($r.Pull.Text -like '*rebuild now pulls*') { throw 'coder pull printed the rebuild note' }
+        foreach ($n in 'NoCache', 'Harness', 'Dashed') {
+            $got = $r.$n
+            if ($got.Text -notlike 'THREW:*Coder-Build*') { throw "$n was not refused with a pointer to Coder-Build: $($got.Text)" }
+            if ($got.Calls | Where-Object { $_ -like 'pull *' }) { throw "$n pulled anyway" }
+        }
+
+        $valid = (Get-Command Invoke-Coder).Parameters['Command'].Attributes |
+                 Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } |
+                 Select-Object -ExpandProperty ValidValues
+        foreach ($c in 'pull', 'rebuild') { if ($valid -notcontains $c) { throw "Invoke-Coder does not accept '$c'" } }
+        $psd = Import-PowerShellDataFile $manifest
+        if ($psd.FunctionsToExport -notcontains 'Invoke-CoderPull') { throw 'the manifest does not export Invoke-CoderPull' }
+        if (-not (Get-Command Invoke-CoderPull -ErrorAction SilentlyContinue)) { throw 'Invoke-CoderPull is not exported' }
+        $help = (Get-Help Invoke-Coder -Full | Out-String)
+        foreach ($want in 'pull the published image', 'alias of pull') {
+            if ($help -notlike "*$want*") { throw "the Invoke-Coder help does not say '$want'" }
+        }
+        if ($help -match 'build\.ps1|Dockerfile|rebuild the image') { throw 'the Invoke-Coder help still describes building' }
+    }
+
+    Test-Step 'a missing image is pulled before a container is created, and a failed pull says why' {
+        $m = Get-Module posh-codeWrapper
+        $r = & $m {
+            $script:CoderTestCalls = [System.Collections.Generic.List[string]]::new()
+            $script:CoderTestPresent = $false
+            $script:CoderTestPullOk = $true
+            function script:docker {
+                $script:CoderTestCalls.Add(($args -join ' '))
+                $code = 0
+                if ($args[0] -eq 'image' -and $args[1] -eq 'inspect' -and -not $script:CoderTestPresent) { $code = 1 }
+                elseif ($args[0] -eq 'pull' -and -not $script:CoderTestPullOk) { $code = 1 }
+                Set-Variable -Name LASTEXITCODE -Value $code -Scope Global
+            }
+            try {
+                $out = [ordered]@{}
+                $out.Text  = (Assert-CoderImage -Image 'ghcr.io/acme/coder:9.9.9' 6>&1 | ForEach-Object { "$_" }) -join "`n"
+                $out.Calls = @($script:CoderTestCalls)
+                $script:CoderTestPullOk = $false
+                $out.Failure = try { Assert-CoderImage -Image 'ghcr.io/acme/coder:9.9.9' 6>$null; '(no error)' } catch { $_.Exception.Message }
+                $script:CoderTestCalls.Clear()
+                $script:CoderTestPresent = $true
+                Assert-CoderImage -Image 'ghcr.io/acme/coder:latest' 6>$null
+                $out.Present = @($script:CoderTestCalls)
+                [pscustomobject]$out
+            } finally {
+                Remove-Item Function:\docker -ErrorAction SilentlyContinue
+                Remove-Variable -Name CoderTestCalls, CoderTestPresent, CoderTestPullOk -Scope Script -ErrorAction SilentlyContinue
+            }
+        }
+        if ($r.Text -notlike '*Pulling ghcr.io/acme/coder:9.9.9 ...*') { throw "no 'Pulling' line: $($r.Text)" }
+        if ($r.Calls -notcontains 'pull ghcr.io/acme/coder:9.9.9') { throw "a missing image was not pulled: $($r.Calls -join ' || ')" }
+        foreach ($want in 'ghcr.io/acme/coder:9.9.9', 'docker login ghcr.io') {
+            if ($r.Failure -notlike "*$want*") { throw "a failed pull does not mention '$want': $($r.Failure)" }
+        }
+        if ($r.Present | Where-Object { $_ -like 'pull *' }) { throw 'an image already present was pulled again' }
+
+        # And the create path asks for it before docker run.
+        $def = (Get-Command Invoke-Coder).Definition
+        $absent = $def.IndexOf("'absent'  {")
+        $assert = $def.IndexOf('Assert-CoderImage', [Math]::Max($absent, 0))
+        $create = $def.IndexOf('New-CoderContainer', [Math]::Max($absent, 0))
+        if ($absent -lt 0 -or $assert -lt 0 -or $assert -gt $create) { throw 'the create path does not call Assert-CoderImage before New-CoderContainer' }
+    }
+
+    Test-Step 'the harness warning fires only for an image below CODER_AGENT_HARNESS, and never says rebuild' {
+        $m = Get-Module posh-codeWrapper
+        $r = & $m {
+            function script:docker {
+                Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
+                $script:CoderTestLabels
+            }
+            try {
+                $out = [ordered]@{}
+                foreach ($case in '4:4', '2:4', '4:1', 'none:4') {
+                    $have, $want = $case -split ':'
+                    $script:CoderTestLabels = if ($have -eq 'none') { '{}' } else { "{""coder.harness"":""$have""}" }
+                    $out[$case] = (Test-CoderImageHarness -DotEnv @{ CODER_AGENT_HARNESS = $want } -Image 'ghcr.io/acme/coder:t' 3>&1 6>&1 |
+                                   ForEach-Object { "$_" }) -join "`n"
+                }
+                [pscustomobject]$out
+            } finally {
+                Remove-Item Function:\docker -ErrorAction SilentlyContinue
+                Remove-Variable -Name CoderTestLabels -Scope Script -ErrorAction SilentlyContinue
+            }
+        }
+        foreach ($quiet in '4:4', '4:1', 'none:4') {
+            if ($r.$quiet) { throw "image harness/CODER_AGENT_HARNESS $quiet warned: $($r.$quiet)" }
+        }
+        $low = $r.'2:4'
+        foreach ($want in 'agent harness 2', 'CODER_AGENT_HARNESS is 4', 'coder pull', 'CODER_IMAGE_TAG', 'coder clean; coder start') {
+            if ($low -notlike "*$want*") { throw "a lower image harness warning does not say '$want': $low" }
+        }
+        if ($low -match 'rebuild') { throw "the harness warning still says rebuild: $low" }
+        $src = Get-Content -Raw -LiteralPath (Join-Path $moduleDir 'posh-codeWrapper.psm1')
+        if ($src -match 'coder rebuild;|Rebuild, then') { throw 'the module still gives rebuild advice' }
+    }
+
+    Test-Step 'nukecoder takes the image repository and legacy coder:* tags, and coder list follows the image' {
+        $m = Get-Module posh-codeWrapper
+        $tmp = New-ScratchDir
+        try {
+            Set-Content -LiteralPath (Join-Path $tmp 'docker-compose.yml') -Value 'services: {}'
+            $r = & $m {
+                param($Scratch)
+                $saved = @{ Image = $env:CODER_IMAGE; Tag = $env:CODER_IMAGE_TAG; Repo = $env:CODER_REPO }
+                $script:CoderTestCalls = [System.Collections.Generic.List[string]]::new()
+                function script:docker {
+                    Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
+                    $script:CoderTestCalls.Add(($args -join ' '))
+                    if ($args[0] -eq 'image' -and $args[1] -eq 'ls') {
+                        'ghcr.io/speckit-coder/coder|latest|aaa'
+                        'ghcr.io/speckit-coder/coder|1.4.0|aaa'
+                        'ghcr.io/speckit-coder/coder|<none>|bbb'
+                        'coder|latest|ccc'
+                        'coder|20260101|ccc'
+                        'ghcr.io/speckit-coder/coder-other|latest|ddd'
+                        'postgres|16|eee'
+                    }
+                }
+                try {
+                    $env:CODER_REPO = $Scratch
+                    $env:CODER_IMAGE = $null
+                    $env:CODER_IMAGE_TAG = '1.4.0'
+                    $images = @(Get-CoderImage | ForEach-Object Reference)
+                    $null = Get-CoderContainer
+                    [pscustomobject]@{ Images = $images; Filters = @($script:CoderTestCalls | Where-Object { $_ -like '*--filter*' }) }
+                } finally {
+                    Remove-Item Function:\docker -ErrorAction SilentlyContinue
+                    Remove-Variable -Name CoderTestCalls -Scope Script -ErrorAction SilentlyContinue
+                    $env:CODER_IMAGE = $saved.Image
+                    $env:CODER_IMAGE_TAG = $saved.Tag
+                    $env:CODER_REPO = $saved.Repo
+                }
+            } $tmp
+        } finally {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $want = @('ghcr.io/speckit-coder/coder:latest', 'ghcr.io/speckit-coder/coder:1.4.0', 'bbb', 'coder:latest', 'coder:20260101')
+        if (($r.Images -join '|') -ne ($want -join '|')) { throw "nukecoder would remove: $($r.Images -join ', '); expected: $($want -join ', ')" }
+        if (-not ($r.Filters | Where-Object { $_ -like '*--filter ancestor=ghcr.io/speckit-coder/coder:1.4.0 *' })) {
+            throw "the container listing does not filter on the resolved image: $($r.Filters -join ' || ')"
+        }
+    }
+
     Test-Step 'PSScriptAnalyzer is clean' {
         if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
             Write-Host '        (PSScriptAnalyzer not installed - skipped)' -ForegroundColor DarkGray
             return
         }
-        # node_modules holds other projects' scripts, which are not ours to lint: MEASURED, Playwright
-        # 1.56.1 (vision/tooling/e2e) ships playwright-core/bin/install_media_pack.ps1, which fails
-        # PSAvoidUsingWMICmdlet three times. -Recurse alone also walks pnpm's hidden .pnpm folder.
+        # node_modules, should one ever appear, holds other projects' scripts, which are not ours to lint.
         $settings = Join-Path $moduleDir 'PSScriptAnalyzerSettings.psd1'
         $r = Get-ChildItem -Path . -Recurse -File -Force -Include *.ps1, *.psm1, *.psd1 |
             Where-Object { $_.FullName -notmatch '[\\/]node_modules[\\/]' } |
@@ -978,48 +1240,32 @@ try {
     }
 
     Test-Step 'shell scripts parse' {
-        # Windows hosts have no bash. The same check runs inside the image on
-        # every build (see the verification RUN in the Dockerfile), so skipping
-        # here loses coverage only until the next build.
+        # The macOS and Linux drivers, their installers and their host checks.
+        # Windows hosts have no bash; those scripts are only run on the other two.
         if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host - covered by the image build)' -ForegroundColor DarkGray
+            Write-Host '        (bash not on this host)' -ForegroundColor DarkGray
             return
         }
-        $scripts = @('dep/docker/entrypoint.sh','dep/docker/healthcheck.sh','dep/docker/profile.d/10-coder.sh',
-                     'dep/scripts/probe-gateway.sh','dep/scripts/probe-sqlite-datafs.sh','dep/scripts/check-banner-once.sh',
-                     'dep/scripts/check-banner-render.sh',
-                     'dep/scripts/check-codex-render.sh','dep/scripts/check-llm-env.sh','dep/scripts/check-gateway-probe.sh',
-                     'dep/scripts/check-provider-env.sh','dep/scripts/check-nvim.sh',
-                     'dep/scripts/check-lazygit.sh','dep/scripts/check-git-pat.sh',
-                     'dep/scripts/check-termide.sh','dep/scripts/check-menu.sh',
-                     'dep/scripts/check-copilot.sh','dep/scripts/check-codex.sh','dep/scripts/check-antigravity.sh',
-                     'dep/scripts/check-macos-host.sh','dep/macos/bin/coder','install-macos.sh',
-                     'dep/scripts/check-linux-host.sh','dep/linux/bin/coder','install-linux.sh',
-                     'dep/scripts/check-vision.sh') +
-                   (Get-ChildItem dep/docker/bin -File | ForEach-Object { "dep/docker/bin/$($_.Name)" })
+        $scripts = @('dep/macos/bin/coder', 'install-macos.sh', 'dep/scripts/check-macos-host.sh',
+                     'dep/linux/bin/coder', 'install-linux.sh', 'dep/scripts/check-linux-host.sh')
         foreach ($s in $scripts) {
-            if ($s -like '*page2text' -or $s -like '*coder-genai-compat') { continue }   # node, not shell
+            if (-not (Test-Path -LiteralPath $s)) { throw "$s is missing" }
             $out = & bash -n $s 2>&1
             if ($LASTEXITCODE -ne 0) { throw "$s : $out" }
         }
     }
 
     Test-Step 'every script with a shebang is executable in git' {
-        # MEASURED: all 27 of them were committed 100644. The image never
-        # noticed - the Dockerfile chmods what it installs - and neither did
-        # Windows, where Git Bash runs a script whatever its mode. On Linux and
-        # macOS five steps in this file failed with "bad interpreter:
-        # Permission denied" or exit 126, because the checks behind them run
-        # coder-persist-env and coder-posh-theme directly.
+        # Windows never notices - Git Bash runs a script whatever its mode - and
+        # a script committed 100644 there fails on Linux and macOS with "bad
+        # interpreter: Permission denied" or exit 126: dep/macos/bin/coder and
+        # the installers are run directly.
         #
         # The mode that counts is the one in the git INDEX: a Windows checkout
         # has no other way to carry it, and a new script added there lands as
         # 100644. The fix is `git update-index --chmod=+x <file>`. Files that
         # are sourced rather than run have no shebang and are left out on
-        # purpose - coder-keyring-init is one, and the Dockerfile gives it 644.
-        # .claude/ holds vendored source projects and prototype/ a throwaway
-        # prototype; neither is run from here. check-vision.sh's exec.bit rule
-        # skips the same two folders, and the two must keep agreeing.
+        # purpose. .claude/ and prototype/ are not run from here.
         if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
             Write-Host '        (git not on this host)' -ForegroundColor DarkGray
             return
@@ -1048,347 +1294,14 @@ try {
         }
     }
 
-    Test-Step 'the splash prints once per session' {
-        # One `coder ssh` session sources 10-coder.sh three times. Guarding the
-        # banner is the only thing keeping that from being three splashes, and
-        # nothing else in the suite would notice if the guard were dropped.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-banner-once.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-        if ("$out" -like 'SKIP:*') { Write-Host "        ($out)" -ForegroundColor DarkGray }
-    }
-
-    Test-Step 'the splash renders as valid UTF-8' {
-        # GNU tr in the image substitutes bytes, so padding the frame with a
-        # box-drawing character emitted lone lead bytes: drawn as U+FFFD, and
-        # the colour escape after each one was eaten. BSD tr on a Mac host is
-        # multibyte-aware and hid that; the check forces LC_ALL=C to see it.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-banner-render.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-        if ("$out" -like 'SKIP:*') { Write-Host "        ($out)" -ForegroundColor DarkGray }
-    }
-
-    Test-Step 'the nvim tool contracts hold' {
-        # Cross-checks sysinit.vim's /opt/nodetools paths against the Dockerfile's
-        # npm pins, and the committed lazy lockfile against the declared plugin
-        # set. Neither coder-verify nor coder-doctor can see this: both run
-        # against a built image, and these are source-tree inconsistencies that
-        # build perfectly cleanly and fail at a user's first :LspInfo.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-nvim.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-        if ("$out" -like 'SKIP:*') { Write-Host "        ($out)" -ForegroundColor DarkGray }
-    }
-
-    Test-Step 'lazygit config paths agree' {
-        # LG_CONFIG_FILE names two files and lazygit exits 1 on either of them
-        # missing, so the path is a contract between four files nothing else
-        # compares: dep/docker/environment, profile.d, the Dockerfile ENV and the
-        # entrypoint's install. Edit three of the four and every existing
-        # container keeps working while a fresh coder-config volume gets a
-        # lazygit that will not start - so it would ship.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-lazygit.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-    }
-
-    Test-Step 'copilot installs at latest and its state directory agrees' {
-        # COPILOT_HOME decides whether the sign-in survives `coder clean`, and
-        # the install decides whether a rebuild picks up the newest agent: a pin
-        # or a missing registry ADD builds perfectly cleanly and ships an old
-        # one. Neither coder-verify nor coder-doctor can be the check.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-copilot.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-    }
-
-    Test-Step 'codex installs at latest, its folders are mounted and its credentials listed' {
-        # A pin, a missing registry ADD or a mount missing from one of the four
-        # lists all build perfectly cleanly, so neither coder-verify nor
-        # coder-doctor can be the check.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-codex.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-    }
-
-    Test-Step 'Invoke-CoderBuild hands -CodexVersion to docker build through build.ps1 and without it' {
-        # A version dropped from the splat or sent under the wrong name still builds, at latest.
-        $m = Get-Module posh-codeWrapper
-        $bare = New-ScratchDir
-        try {
-            Set-Content -LiteralPath (Join-Path $bare 'Dockerfile') -Value ''
-            # A closure over the list: inside build.ps1 the mock's $script: is build.ps1's own scope.
-            $sink = [Collections.Generic.List[string]]::new()
-            $builds = & $m {
-                param($Repo, $Bare, $Sink)
-                Set-Item -Path Function:script:docker -Value {
-                    Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
-                    if ($args[0] -eq 'build') { $Sink.Add((@($args) -join ' ')) }
-                }.GetNewClosure()
-                try {
-                    foreach ($root in $Repo, $Bare) {
-                        Invoke-CoderBuild -Root $root -AgentHarness 1 -SkipSmokeTest -CodexVersion 9.8.7 *> $null
-                        Invoke-CoderBuild -Root $root -AgentHarness 1 -SkipSmokeTest *> $null
-                    }
-                    , $Sink.ToArray()
-                } finally {
-                    Remove-Item Function:script:docker -ErrorAction SilentlyContinue
-                }
-            } $repo $bare $sink
-            if ($builds.Count -ne 4) { throw "expected 4 docker builds, got $($builds.Count): $($builds -join ' || ')" }
-            foreach ($i in 0, 2) {
-                $arm = @('build.ps1', 'plain docker build')[$i / 2]
-                if ($builds[$i] -notmatch '--build-arg CODEX_VERSION=9\.8\.7( |$)') { throw "$arm did not pass CODEX_VERSION=9.8.7: $($builds[$i])" }
-                if ($builds[$i + 1] -match 'CODEX_VERSION') { throw "$arm passed a CODEX_VERSION without -CodexVersion: $($builds[$i + 1])" }
-            }
-        } finally {
-            Remove-Item -LiteralPath $bare -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    Test-Step 'antigravity installs at latest, its checksum and state path agree' {
-        # The channel serves only its newest build and names it in a manifest
-        # the stage ADDs, so a pin or a missing ADD builds perfectly cleanly and
-        # ships an old agent. The checksum is read out of that manifest and is
-        # the only one in the Dockerfile, so it reads as an outlier to be tidied
-        # away. ~/.gemini is not movable by any environment variable, so the
-        # wrappers' bind mount is the only thing deciding whether the sign-in
-        # survives `coder clean`. All three fail by building perfectly cleanly,
-        # so neither coder-verify nor coder-doctor can be the check.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-antigravity.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-    }
-
-    Test-Step 'the termide wiring holds' {
-        # The check that earns the script is the top-level-key one: a key above
-        # the first [section] in termide's config.toml is IGNORED at 0.35.0,
-        # and termide's own theme documentation demonstrates exactly that
-        # broken form - so it is a regression someone will reintroduce from
-        # upstream docs. The config would still parse, still validate through
-        # termide's own loader, still install, and do nothing. No TOML parser
-        # catches that, and neither coder-verify nor coder-doctor can: both run
-        # against a built image and this builds perfectly cleanly.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-termide.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-        if ("$out" -like 'SKIP:*') { Write-Host "        ($out)" -ForegroundColor DarkGray }
-    }
-
-    Test-Step 'the menu command is wired up' {
-        # `menu` is one symlink and nothing else - which is the reason it is not
-        # called `help`. MEASURED: `help` is a bash BUILTIN and a PowerShell
-        # FUNCTION, both of which outrank a file on PATH, so that name needs a
-        # wrapper in each shell and a profile.d wrapper still never reaches
-        # `ssh host 'help'`. The cost of the simpler design is that dropping
-        # the symlink breaks nothing anywhere else - coder-menu is still on
-        # PATH under its long name - so the only symptom is that the command
-        # the splash tells every user to type does not exist. This also pins
-        # the command table against the Dockerfile and the banner's hints, the
-        # two lists it can drift from.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host - covered by the image build)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-menu.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-        if ("$out" -like 'SKIP:*') { Write-Host "        ($out)" -ForegroundColor DarkGray }
-    }
-
-    Test-Step 'the git personal access token reaches git and lazygit' {
-        # GIT_PERSONAL_ACCESS_TOKEN has the same shape of failure as the
-        # provider variables - a token that reaches the container and not the
-        # SESSION leaves lazygit asking for a password over `coder ssh` while
-        # `coder exec` pushes fine - plus one of its own: a credential
-        # helper that is not wired into ~/.gitconfig, or is wired per-repo,
-        # makes every https remote prompt. Neither is visible from the variable.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host - covered by the image build)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-git-pat.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-        if ("$out" -like '*SKIP:*') { Write-Host "        ($out)" -ForegroundColor DarkGray }
-    }
-
-    Test-Step 'the provider environment reaches an ssh session' {
-        # The container HAD its gateway URL - .env set it and `docker run --env`
-        # passed it - and the ssh session did not, because the entrypoint
-        # persisted CODER_WORKDIR and CODER_POSH_THEME to /etc/environment and
-        # nothing else. An agent that resolved an {env:} placeholder to ""
-        # threw ERR_INVALID_URL on "" + "/chat/completions" before a packet
-        # left the container, while the wrapper - which goes through `docker
-        # exec`, and so inherits the container environment - kept working.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host - covered by the image build)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-provider-env.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-        if ("$out" -like '*SKIP:*') { Write-Host "        ($out)" -ForegroundColor DarkGray }
-    }
-
-    Test-Step 'the endpoint lists render into Codex overrides, and the codex launcher passes them with keys and the CA' {
-        # A slot that answers POST /responses goes direct; a 404 or 405, or the
-        # genai slot, goes through the loopback translator with a route in
-        # codex.json. Keys appear only as env_key names - driven against stub
-        # servers. The same script then runs the launcher against a stub Codex.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host - covered by the image build)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-codex-render.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-    }
-
-    Test-Step 'the launcher environment exports keys, spares loopback and starts the shim once' {
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host - covered by the image build)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-llm-env.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-    }
-
-    Test-Step 'the gateway probe judges each Responses case alone and never passes an unreached gateway' {
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host - covered by the image build)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-gateway-probe.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-    }
-
-    Test-Step 'the prompt theme resolver picks, falls back and switches off' {
-        # coder-posh-theme is the single contract behind BOTH prompts, and every
-        # one of its interesting cases is pure string handling - no image needed.
-        # A throwaway theme directory stands in for /opt/oh-my-posh/themes.
-        if (-not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (bash not on this host - covered by the image build)' -ForegroundColor DarkGray
-            return
-        }
-        $dir = Join-Path ([IO.Path]::GetTempPath()) "coder-themes-$([guid]::NewGuid())"
-        New-Item -ItemType Directory -Path $dir | Out-Null
-        try {
-            foreach ($t in 'powerline', 'tokyo') {
-                '{}' | Set-Content -LiteralPath (Join-Path $dir "$t.omp.json") -NoNewline
-            }
-            # '' is the case docker-compose actually sends when the user never set
-            # the variable, and it must mean "default", not "off".
-            $resolves = @{
-                ''               = 'powerline.omp.json'
-                'tokyo'          = 'tokyo.omp.json'
-                'tokyo.omp.json' = 'tokyo.omp.json'
-                'no-such-theme'  = 'powerline.omp.json'
-            }
-            foreach ($theme in $resolves.Keys) {
-                $out = & bash -c "POSH_THEMES_PATH='$dir' CODER_POSH_THEME='$theme' ./dep/docker/bin/coder-posh-theme 2>/dev/null"
-                if ($LASTEXITCODE -ne 0) { throw "'$theme' exited $LASTEXITCODE" }
-                if ("$out" -notlike "*$($resolves[$theme])") {
-                    throw "'$theme' resolved to '$out', expected *$($resolves[$theme])"
-                }
-            }
-            foreach ($off in 'off', 'none', 'disabled', '0') {
-                $out = & bash -c "POSH_THEMES_PATH='$dir' CODER_POSH_THEME='$off' ./dep/docker/bin/coder-posh-theme 2>/dev/null"
-                if ($LASTEXITCODE -eq 0) { throw "'$off' should disable the prompt" }
-                # Stdout is eval'd by profile.d, so it has to be EMPTY here.
-                if ("$out") { throw "'$off' printed '$out' on stdout" }
-            }
-        }
-        finally { Remove-Item -LiteralPath $dir -Recurse -Force }
-    }
-
-    Test-Step 'JSON configs are valid' {
-        foreach ($j in @('dep/docker/antigravity/settings.json') +
-                       (Get-ChildItem dep/docker/llm/providers -Filter *.json |
-                        ForEach-Object { "dep/docker/llm/providers/$($_.Name)" })) {
-            $null = Get-Content $j -Raw | ConvertFrom-Json
-        }
-    }
-
-    Test-Step 'the fontconfig rules are well-formed XML' {
-        # Worth its own step because fontconfig reports a malformed local.conf
-        # at RUNTIME and then carries on with default fonts, so the first sign
-        # of trouble is a Chromium render in tofu. A double hyphen inside an XML
-        # comment is the easy way to write this file wrong - it is a hard parse
-        # error, and the word "nerd-font" or a `--flag` in prose is all it takes.
-        [xml]$null = Get-Content dep/docker/fonts/local.conf -Raw
-    }
-
-    Test-Step 'the genai compat shim keeps its wire contract' {
-        # The shim is a real HTTP server, so the check spawns it against a
-        # stand-in upstream and asserts on bytes in both directions: one
-        # flattened user turn with the tools as text, and a reply in the
-        # ENCODING the caller asked for. A tool-bearing turn is buffered
-        # upstream; handing that JSON back to a caller that asked for a stream
-        # is a blank turn, because an OpenAI SDK parses it as SSE.
-        & node --check dep/docker/bin/coder-genai-compat
-        if ($LASTEXITCODE -ne 0) { throw 'coder-genai-compat does not parse' }
-        $out = & node ./dep/scripts/check-genai-compat.mjs 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-
-        # The Responses route (Codex) is checked the same way: a Chat-only
-        # stand-in records what the shim sends, and the reply is read back as
-        # the Responses object or event stream Codex expects.
-        $out = & node ./dep/scripts/check-genai-responses.mjs 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-
-        # The live half runs in the container step below, where Codex
-        # is installed. Parse it here so a typo in it is not discovered only
-        # by a host that happens to have Docker.
-        & node --check ./dep/scripts/check-genai-live.mjs
-        if ($LASTEXITCODE -ne 0) { throw 'check-genai-live.mjs does not parse' }
-
-        # The gateway probe drives the shim against a real gateway with a key;
-        # here it only proves its own classifier against a stand-in.
-        $out = & node ./dep/scripts/probe-codex-gateway.mjs --self-test 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-    }
-
-    Test-Step 'the workspace MCP server speaks MCP, edits files and stays inside its root' {
-        # Codex's read_document, render_pages, write_file and edit_file. The
-        # document readers and poppler live in the image, so a host run SKIPs
-        # those cases; the container step runs them all with --require-all.
-        & node --check dep/docker/bin/coder-workspace-mcp
-        if ($LASTEXITCODE -ne 0) { throw 'coder-workspace-mcp does not parse' }
-        $out = & node ./dep/scripts/check-workspace-mcp.mjs 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-        if ("$out" -like '*SKIP:*') { Write-Host "        ($(("$out" -split 'SKIP: ')[1] -replace 'workspace-mcp:.*$', ''))" -ForegroundColor DarkGray }
-    }
-
     Test-Step 'the old brand and the old agent are fully gone' {
         # Operational references only. Prose that EXPLAINS the migration is
         # meant to survive. What must not survive is the old name and the
         # Anthropic key.
         #
-        # 'anthropic' on its own is deliberately NOT matched: it appears in the
-        # Dockerfile's package name for the cld install, which is a dependency
-        # the image chose, not a leftover.
+        # 'anthropic' on its own is deliberately NOT matched: it is part of the
+        # package name of the cld CLI the image installs, a dependency the image
+        # chose, not a leftover.
         #
         # This file excludes itself; the patterns below would otherwise match.
         $patterns = 'clavis', 'ANTHROPIC_API_KEY'
@@ -1403,106 +1316,38 @@ try {
         }
     }
 
-    Test-Step 'every Dockerfile COPY source exists' {
-        # MEASURED: moving docker/ to dep/docker/ broke all seventeen of these
-        # at once, and nothing short of a full image build said so. A COPY
-        # source is a path in the build context, so checking one needs no
-        # Docker. The installed copy is held to the same list further down.
-        $sources = @(Get-DockerfileCopySource -Dockerfile (Join-Path $repo 'Dockerfile'))
-        if ($sources.Count -lt 10) {
-            throw "found only $($sources.Count) COPY sources - suspect the parser before the Dockerfile"
-        }
-        $missing = @($sources | Where-Object { -not (Test-Path -LiteralPath (Join-Path $repo $_)) })
-        if ($missing) { throw "not in the build context: $($missing -join ', ')" }
-        if ($sources -notcontains 'vision/') {
-            throw 'the Dockerfile no longer COPYs vision/ from the build context, so this check and the installed-copy check no longer cover it'
-        }
-    }
-
-    Test-Step 'the healthcheck reports in time for the wrappers' {
-        # The wrappers wait on docker's health status, so how fast the image
-        # reports it is a contract between the two. Without --start-interval the
-        # first probe is a whole --interval away, which is the hole the old 60s
-        # wait fell into; and --start-period has to outlast a first boot, or a
-        # container still preparing its volumes is called unhealthy and every
-        # wait ends early.
-        $hc = @((Get-Content (Join-Path $repo 'Dockerfile')) | Where-Object { $_ -match '^HEALTHCHECK\s' })
-        if ($hc.Count -ne 1) { throw "expected one HEALTHCHECK line, found $($hc.Count)" }
-        if ($hc[0] -notmatch '--start-interval=(\d+)s') { throw "no --start-interval in: $($hc[0])" }
-        if ([int]$Matches[1] -gt 5) { throw "--start-interval=$($Matches[1])s is too coarse to be seen as soon as sshd binds" }
-        if ($hc[0] -notmatch '--start-period=(\d+)s') { throw "no --start-period in: $($hc[0])" }
-        if ([int]$Matches[1] -lt 120) { throw "--start-period=$($Matches[1])s is shorter than a measured first boot" }
-    }
-
-    Test-Step 'install-windows.ps1 stages a self-contained module' {
-        # "Self-contained" is the whole contract: `coder rebuild` from an
-        # installed copy has no checkout to fall back on, so a COPY source the
-        # payload list forgot is a build that fails on someone else's machine.
+    Test-Step 'install-windows.ps1 stages exactly the files an installed copy needs' {
+        # An installed copy pulls its image and builds nothing, so it carries
+        # the module, the files that make its folder a coder root, and the
+        # settings template - and nothing that belonged to a build context.
         $tmp = New-ScratchDir
         try {
             $dest  = Join-Path $tmp 'Modules'
             $local = Join-Path $tmp 'LocalApp'
-            Invoke-ScratchInstall -Destination $dest -LocalAppData $local
+            $said  = Invoke-ScratchInstall -Destination $dest -LocalAppData $local
 
             $ver  = (Import-PowerShellDataFile $manifest).ModuleVersion
             $root = Join-Path $dest "posh-codeWrapper/$ver"
             $null = Test-ModuleManifest (Join-Path $root 'posh-codeWrapper.psd1')
 
-            foreach ($f in 'posh-codeWrapper.psm1', 'posh-codeWrapper.format.ps1xml', 'Dockerfile', '.dockerignore',
-                           '.env.example', '.coder-install.json', 'dep/scripts/build.ps1') {
-                if (-not (Test-Path -LiteralPath (Join-Path $root $f))) { throw "the install has no $f" }
-            }
-            $missing = @(Get-DockerfileCopySource -Dockerfile (Join-Path $root 'Dockerfile') |
-                         Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_)) })
-            if ($missing) { throw "the installed build context lacks: $($missing -join ', ')" }
-
-            foreach ($f in 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'bin/vision') {
-                if (-not (Test-Path -LiteralPath (Join-Path $root "vision/$f"))) { throw "the install has no vision/$f" }
-            }
-            if (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) {
-                $tracked = @(& git -c 'safe.directory=*' -C $repo ls-files vision 2>$null)
-                if ($LASTEXITCODE -eq 0) {
-                    $lost = @($tracked | Where-Object { (Test-Path -LiteralPath (Join-Path $repo $_)) -and
-                                                       -not (Test-Path -LiteralPath (Join-Path $root $_)) })
-                    if ($lost) { throw "the install lacks $($lost -join ', '), which the checkout tracks" }
-                }
-            }
-            $leaks = @(Get-VisionBuildOutput -Folder (Join-Path $root 'vision'))
-            if ($leaks) { throw "the install carries Vision build output: $($leaks -join ', ')" }
-
-            # The install above is of this checkout, which may hold none. A copy that holds every kind
-            # of build output, at the root and deeper, shows the skip working; the same listing of the
-            # source shows the check sees each kind.
-            $seeded = Join-Path $tmp 'seeded'
-            New-SeededVisionCheckout -Folder $seeded
-            $planted = @(Get-VisionBuildOutput -Folder (Join-Path $seeded 'vision') | ForEach-Object { Split-Path $_ -Leaf })
-            foreach ($n in $visionBuildDirs) {
-                if ($planted -notcontains $n) { throw "Get-VisionBuildOutput does not see a $n directory that the seeded checkout holds" }
-            }
-            $seededDest = Join-Path $tmp 'SeededModules'
-            Invoke-ScratchInstall -Installer (Join-Path $seeded 'install-windows.ps1') -Destination $seededDest `
-                -LocalAppData (Join-Path $tmp 'SeededLocalApp')
-            $vroot = Join-Path $seededDest "posh-codeWrapper/$ver/vision"
-            $got = @(Get-ChildItem -LiteralPath $vroot -Recurse -Force -File |
-                     ForEach-Object { [IO.Path]::GetRelativePath($vroot, $_.FullName) -replace '\\', '/' } | Sort-Object)
-            $want = @('.npmrc', 'apps/server/src/main.ts', 'apps/web/src/distribution.ts', 'bin/vision', 'package.json')
+            $got = @(Get-ChildItem -LiteralPath $root -Recurse -Force -File |
+                     ForEach-Object { [IO.Path]::GetRelativePath($root, $_.FullName) -replace '\\', '/' } | Sort-Object)
+            $want = @('.coder-install.json', '.coder-root', '.env.example', 'docker-compose.yml',
+                      'posh-codeWrapper.format.ps1xml', 'posh-codeWrapper.psd1', 'posh-codeWrapper.psm1') | Sort-Object
             if (($got -join '|') -ne ($want -join '|')) {
-                throw "a checkout holding build output installed vision/ as: $($got -join ', '), expected only its sources"
+                throw "the install holds: $($got -join ', '); expected exactly: $($want -join ', ')"
             }
-
-            $ignored = @(Get-Content -LiteralPath (Join-Path $repo '.dockerignore'))
-            foreach ($n in $visionBuildDirs) {
-                if ($ignored -notcontains "**/$n/") {
-                    throw ".dockerignore does not exclude **/$n/, so a build from a checkout would send it to the daemon"
+            foreach ($f in 'docker-compose.yml', '.coder-root', '.env.example') {
+                if ((Get-FileHash -LiteralPath (Join-Path $root $f)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $repo $f)).Hash) {
+                    throw "the installed $f is not a copy of the checkout's"
                 }
             }
-
-            # Dev-only files stay behind, and secrets never enter the module
-            # folder - that is what the per-user .env is for.
-            foreach ($f in '.env', 'PSScriptAnalyzerSettings.psd1', 'install-windows.ps1', 'install-macos.sh',
-                           'install-linux.sh', 'dep/scripts/test.ps1', 'dep/windows', 'dep/macos', 'dep/linux') {
-                if (Test-Path -LiteralPath (Join-Path $root $f)) { throw "the install carries $f" }
+            $src = Get-Content -Raw -LiteralPath (Join-Path $repo 'install-windows.ps1')
+            if ($src -match "From = '(Dockerfile|\.dockerignore|dep/docker|dep/scripts/build\.ps1|vision|coder-harness)'") {
+                throw "install-windows.ps1 still ships $($Matches[1])"
             }
+            if ($src -match 'MEASURED|coder rebuild|build context') { throw 'install-windows.ps1 still describes the build payload' }
+            if ("$said" -notlike '*coder pull*') { throw "the post-install text does not mention coder pull: $said" }
 
             # Seeded from the checkout's .env when there is one, else the
             # example. Compared by hash, so no value is ever printed.
@@ -1515,11 +1360,11 @@ try {
 
             # The second run is the upgrade path: the user's edits survive, and
             # a version that would shadow this one on autoload is gone.
-            Set-Content -LiteralPath $seed -Value 'CODER_PROVIDER=edited-by-test'
+            Set-Content -LiteralPath $seed -Value 'CODER_IMAGE_TAG=edited-by-test'
             $stale = Join-Path $dest 'posh-codeWrapper/0.0.1'
             $null = New-Item -ItemType Directory -Force -Path $stale
             Set-Content -LiteralPath (Join-Path $stale 'posh-codeWrapper.psd1') -Value '@{}'
-            Invoke-ScratchInstall -Destination $dest -LocalAppData $local
+            $null = Invoke-ScratchInstall -Destination $dest -LocalAppData $local
 
             if ((Get-Content -LiteralPath $seed -Raw) -notmatch 'edited-by-test') {
                 throw 'a second install overwrote the per-user .env'
@@ -1536,8 +1381,8 @@ try {
         }
     }
 
-    Test-Step 'each layout finds its own build root and .env' {
-        # The module finds its build context in two shapes - beside itself when
+    Test-Step 'each layout finds its own coder root and .env' {
+        # The module finds its coder root in two shapes - beside itself when
         # installed, three levels up from dep/windows/posh-codeWrapper/ in a
         # checkout - and reads a different .env in each. Asked from a folder
         # that is neither, so the cwd walk cannot answer for it.
@@ -1545,7 +1390,7 @@ try {
         try {
             $dest  = Join-Path $tmp 'Modules'
             $local = Join-Path $tmp 'LocalApp'
-            Invoke-ScratchInstall -Destination $dest -LocalAppData $local
+            $null = Invoke-ScratchInstall -Destination $dest -LocalAppData $local
             $ver       = (Import-PowerShellDataFile $manifest).ModuleVersion
             $installed = Join-Path $dest "posh-codeWrapper/$ver"
             $neutral   = (New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'elsewhere')).FullName
@@ -1557,7 +1402,7 @@ try {
                 Set-Location -LiteralPath $Cwd
                 $m = Import-Module $Psd1 -Force -PassThru
                 [pscustomobject]@{
-                    Root   = & $m { Resolve-CoderBuildRoot }
+                    Root   = & $m { Resolve-CoderRoot }
                     DotEnv = & $m { Get-CoderDotEnvPath }
                     State  = & $m { $script:StateDir }
                 }
@@ -1579,13 +1424,13 @@ try {
                 throw "the module's state dir is $($inst.State), but install-windows.ps1 seeds $stateDir"
             }
             if ((& $norm $inst.Root) -ne (& $norm $installed)) {
-                throw "the installed copy resolved its build root to $($inst.Root)"
+                throw "the installed copy resolved its coder root to $($inst.Root)"
             }
             if ((& $norm $inst.DotEnv) -ne (& $norm (Join-Path $stateDir '.env'))) {
                 throw "the installed copy reads $($inst.DotEnv) instead of the per-user .env"
             }
             if ((& $norm $chk.Root) -ne (& $norm $repo)) {
-                throw "the checkout resolved its build root to $($chk.Root)"
+                throw "the checkout resolved its coder root to $($chk.Root)"
             }
             if ((& $norm $chk.DotEnv) -ne (& $norm (Join-Path $repo '.env'))) {
                 throw "the checkout reads $($chk.DotEnv) instead of its own .env"
@@ -1623,440 +1468,6 @@ try {
         $out = & bash ./dep/scripts/check-linux-host.sh 2>&1
         if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
     }
-
-    Test-Step 'the Vision local checks hold' {
-        # The gate until hosted CI exists: Vision list drift across the wrappers and compose, the
-        # loopback-only publish, the term rules, exec bits and, through check-vision.mjs when node is
-        # on PATH, the workspace graph and import boundaries. --self-test builds its fixtures in a
-        # scratch git repository, so neither call writes into the checkout. Skipped on Windows for the
-        # reason the macOS step gives.
-        if ($IsWindows -or -not (Get-Command bash -CommandType Application -ErrorAction SilentlyContinue)) {
-            Write-Host '        (not a macOS or Linux host - run it on one)' -ForegroundColor DarkGray
-            return
-        }
-        $out = & bash ./dep/scripts/check-vision.sh 2>&1
-        if ($LASTEXITCODE -ne 0) { throw (($out | Where-Object { $_ -notmatch '^\s+ok\s' }) -join '; ') }
-        $out = & bash ./dep/scripts/check-vision.sh --self-test 2>&1
-        if ($LASTEXITCODE -ne 0) { throw (($out | Where-Object { $_ -notmatch '^\s+ok\s' }) -join '; ') }
-    }
-
-    if ($StaticOnly) { return }
-
-    Write-Host "`ncontainer" -ForegroundColor Cyan
-    $docker = Get-Command docker -ErrorAction SilentlyContinue
-    if (-not $docker) {
-        Write-Host '  SKIP  docker not available on this host' -ForegroundColor Yellow
-        return
-    }
-
-    if ($Build) {
-        Test-Step 'image builds' {
-            & "$PSScriptRoot/build.ps1" -Tag $Tag -AgentHarness 4 -SkipSmokeTest
-            if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-        }
-    }
-
-    # The level the image under test was built with. An unlabelled image predates
-    # CODER_AGENT_HARNESS and shipped every agent.
-    $labels  = docker image inspect --format '{{json .Config.Labels}}' $Tag 2>$null | ConvertFrom-Json
-    $label   = if ($labels) { $labels.PSObject.Properties['coder.harness'] } else { $null }
-    $harness = if ($label -and $label.Value) { [int]$label.Value } else { 4 }
-    $scratch = Join-Path ([IO.Path]::GetTempPath()) "coder-test-$PID"
-
-    Test-Step 'coder-doctor passes in a login shell' {
-        # Through the ENTRYPOINT: it renders the agents' config, which
-        # coder-doctor checks. Its default
-        # branch drops to coder and uses a login shell, so /etc/profile.d still
-        # applies - that is the propagation path we want under test.
-        docker run --rm $Tag coder-doctor
-        if ($LASTEXITCODE -ne 0) { throw 'coder-doctor reported failures' }
-    }
-
-    # A docker run with a deadline, shared by the live genai check and the Codex round trips.
-    # stdout and stderr stay apart on purpose. Codex narrates its own tool calls
-    # on stderr, token included, so a merged stream finds the token after turn
-    # one and never checks that the second translation leg (tool output back to
-    # the model, then its reply) produced the right answer. The entrypoint's
-    # boot lines precede the reply on stdout, hence the last line, not "contains".
-    $codexTimeoutSec = 300
-
-    function Invoke-ContainerRun {
-        param([string[]]$Argument, [string]$Container, [int]$TimeoutSec = $codexTimeoutSec)
-        $psi = [Diagnostics.ProcessStartInfo]::new($docker.Source)
-        foreach ($a in $Argument) { $psi.ArgumentList.Add($a) }
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError  = $true
-        $psi.UseShellExecute        = $false
-        $proc = [Diagnostics.Process]::Start($psi)
-        $stdout = $proc.StandardOutput.ReadToEndAsync()
-        $stderr = $proc.StandardError.ReadToEndAsync()
-        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
-            # Killing the client leaves the container running.
-            docker kill $Container 2>&1 | Out-Null
-            try { $proc.Kill() } catch { Write-Verbose "client already gone: $_" }
-            throw "the container run did not finish within $TimeoutSec s"
-        }
-        $proc.WaitForExit()
-        [pscustomobject]@{ ExitCode = $proc.ExitCode; Stdout = $stdout.Result; Stderr = $stderr.Result }
-    }
-
-    Test-Step 'a genai turn through Codex answers and STOPS' {
-        # The static checks assert the bytes the shim emits. This asserts what
-        # the user gets, against the real binary, because its parser is
-        # not ours and "the bytes look right" is exactly what was believed
-        # while every session came back empty.
-        #
-        # Codex is installed inside the image and nowhere else, so the
-        # check skips on the host and does its live half here, through the
-        # repo's renderer, launcher and shim. The repo is mounted read-only;
-        # the gateway is a stand-in inside the container, so this needs no key
-        # and never leaves the container.
-        #
-        # The check bounds each turn itself; the deadline here only keeps a
-        # wedged container from hanging the suite if the check cannot.
-        $container = "coder-test-genai-live-$([guid]::NewGuid().ToString('N').Substring(0, 12))"
-        $result = Invoke-ContainerRun -Container $container -TimeoutSec 600 -Argument @(
-            'run', '--rm', '--name', $container, '--user', 'coder',
-            '-v', "${repo}:/repo:ro", '--entrypoint', 'bash', $Tag,
-            '-lc', 'node /repo/dep/scripts/check-genai-live.mjs')
-        $out = "$($result.Stdout)$($result.Stderr)"
-        if ($result.ExitCode -ne 0) { throw ($out.Trim() -replace '\r?\n', '; ') }
-        if ($out -match 'SKIP') { throw "Codex was not installed in the image: $out" }
-    }
-
-    Test-Step 'the workspace MCP server reads docx, xlsx, pptx and PDF in the image' {
-        # The image has every document library and poppler, so nothing may SKIP.
-        $out = docker run --rm --user coder -v "${repo}:/repo:ro" --entrypoint bash $Tag `
-            -lc 'cd /tmp && node /repo/dep/scripts/check-workspace-mcp.mjs --require-all' 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ($out -join '; ') }
-    }
-
-    Test-Step 'pwsh and its shared modules are present' {
-        docker run --rm --entrypoint bash --user coder $Tag -lc `
-            'pwsh -NoLogo -NoProfile -c "if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { exit 1 }"'
-        if ($LASTEXITCODE -ne 0) { throw 'pwsh missing or PSScriptAnalyzer not installed' }
-    }
-
-    Test-Step 'the bash prompt is oh-my-posh in an interactive login shell' {
-        # -lic, because profile.d installs the prompt for INTERACTIVE shells only:
-        # a plain `bash -lc` would pass while the thing a user actually sees was
-        # broken. And the observable is PROMPT_COMMAND, NOT PS1 - oh-my-posh
-        # rewrites PS1 from inside its hook, and the hook only fires when a prompt
-        # is about to be DRAWN, which never happens in a `bash -c`. Asserting on
-        # PS1 here fails against a perfectly working image.
-        $out = docker run --rm -e CODER_NO_BANNER=1 `
-                 --entrypoint bash --user coder $Tag `
-                 -lic 'echo "hook=$PROMPT_COMMAND cfg=$POSH_CONFIG"' 2>&1
-        if ("$out" -notmatch '_omp_hook') { throw "prompt hook not installed: $out" }
-        if ("$out" -notmatch 'powerline\.omp\.json') { throw "wrong default theme: $out" }
-
-        # The other half of the same guarantee: a non-interactive shell must come
-        # away with NOTHING, or `ssh host cmd` and scp get corrupted output.
-        $out = docker run --rm --entrypoint bash --user coder $Tag `
-                 -lc 'echo "hook=[$PROMPT_COMMAND]"' 2>&1
-        if ("$out" -match '_omp_hook') { throw "prompt leaked into a non-interactive shell: $out" }
-    }
-
-    Test-Step 'menu resolves in every session type' {
-        # The half no static check can reach: what a SHELL resolves. Three
-        # session types, because they have three different PATHs and `menu` is
-        # nothing but a file on it. The third is the one the old `help` design
-        # could never have passed: `ssh host 'cmd'` and a bare `docker exec`
-        # source no profile, so a shell-function wrapper would not exist there.
-        #
-        # CODER_NO_BANNER is set deliberately and the splash is expected ANYWAY:
-        # coder-menu strips that variable, because it suppresses the AUTOMATIC
-        # splash and not one asked for by name.
-        $out = docker run --rm -e CODER_NO_BANNER=1 `
-                 --entrypoint bash --user coder $Tag `
-                 -lc 'command -v menu; menu --plain 2>&1 | head -40' 2>&1
-        if ("$out" -notmatch '/usr/local/bin/menu') { throw "menu is not on PATH in a login shell: $out" }
-        if ("$out" -notmatch 'P O W E R') { throw "menu did not print the splash: $out" }
-
-        # No login shell, no profile.d - the case a shell wrapper cannot reach.
-        $out = docker run --rm --entrypoint bash --user coder $Tag `
-                 -c 'menu --commands --plain' 2>&1
-        if ("$out" -notmatch 'coder-doctor') { throw "menu failed in a non-login shell: $out" }
-
-        # pwsh, where `menu` is an ordinary application and needs no profile.
-        $out = docker run --rm --entrypoint bash --user coder $Tag `
-                 -lc 'pwsh -NoLogo -NoProfile -c "(menu --commands --plain) -match \"coder-doctor\" | Select-Object -First 1"' 2>&1
-        if ("$out" -notmatch 'coder-doctor') { throw "menu did not run from pwsh: $out" }
-
-        # And the name deliberately NOT taken: bash's own help must still work.
-        $out = docker run --rm --entrypoint bash --user coder $Tag `
-                 -lc 'help read' 2>&1
-        if ("$out" -notmatch 'read \[-ers\]') { throw "bash's builtin help was shadowed: $out" }
-    }
-
-    Test-Step 'CODER_POSH_THEME selects a theme and switches the prompt off' {
-        # Through the ENTRYPOINT, which is what copies the variable into
-        # /etc/environment - without that step a `docker run -e` never reaches an
-        # sshd session, and this is the check that would notice.
-        $out = docker run --rm -e CODER_POSH_THEME=tokyo `
-                 $Tag bash -lc 'grep "^CODER_POSH_THEME=" /etc/environment; coder-posh-theme' 2>&1
-        if ("$out" -notmatch 'tokyo\.omp\.json') { throw "theme not selected: $out" }
-
-        $out = docker run --rm -e CODER_NO_BANNER=1 -e CODER_POSH_THEME=off `
-                 --entrypoint bash --user coder $Tag -lic 'echo "hook=[$PROMPT_COMMAND]"' 2>&1
-        if ("$out" -match '_omp_hook') { throw "CODER_POSH_THEME=off did not disable the prompt: $out" }
-    }
-
-    Test-Step 'the provider environment lands in /etc/environment' {
-        # The container half of dep/scripts/check-provider-env.sh, and the same
-        # shape as the CODER_POSH_THEME step above: through the ENTRYPOINT,
-        # which is the only thing that carries a `docker run -e` across the
-        # boundary sshd does not. Asserting on the FILE rather than on `env`
-        # is the point - `docker run ... bash -lc` inherits the container
-        # environment and would pass with the bug fully present.
-        $out = docker run --rm `
-                 -e CODER_LLM_NAMES=genai,llamacpp `
-                 -e CODER_LLM_URLS=https://gateway.example.test/v1/,http://host.docker.internal:8080/v1 `
-                 -e 'CODER_LLM_KEYS=doctor-test-key,' `
-                 $Tag bash -lc 'grep -E "^CODER_LLM_" /etc/environment; a=/run/coder/codex/args; sed -n "s/^-c model_providers\.coder-\([^.]*\)\.name=.*/\1/p" $a; sed -n "s/^-c model_providers\.coder-genai\.env_key=\"\(.*\)\"$/\1/p" $a; cat /run/coder/llm/genai.key; echo' 2>&1
-        if ("$out" -notmatch 'CODER_LLM_URLS="https://gateway\.example\.test/v1/,') {
-            throw "CODER_LLM_URLS did not reach /etc/environment: $out"
-        }
-        # The key list reaches Codex as the name of an environment variable the
-        # launcher fills from the key file, never through the world-readable
-        # /etc/environment.
-        if ("$out" -match 'CODER_LLM_KEYS') { throw "CODER_LLM_KEYS was written to /etc/environment: $out" }
-        if (@($out) -notcontains 'genai' -or @($out) -notcontains 'llamacpp') { throw "both endpoints were not rendered: $out" }
-        if (@($out) -notcontains 'CODER_LLM_KEY_GENAI') { throw "genai env_key does not name its key variable: $out" }
-        if ("$out" -notmatch 'doctor-test-key') { throw "the key file does not hold the key: $out" }
-
-        # And the other direction: a variable the container was NOT given must
-        # not be left behind in the file, or a value deleted from .env keeps
-        # working until somebody rebuilds and cannot work out why it stopped.
-        $out = docker run --rm -e GENAI_BASE_URL=https://retired.example.test/v1/ -e OPENCODE_MODEL=genai/x $Tag bash -lc `
-                 'grep -c "^\(CODER_LLM_URLS\|GENAI_BASE_URL\|OPENCODE_MODEL\)=" /etc/environment; true' 2>&1
-        if ("$(@($out)[-1])".Trim() -ne '0') { throw "an unset or retired variable was written anyway: $out" }
-    }
-
-    Test-Step 'the git token reaches a session and git can use it' {
-        # The container half of dep/scripts/check-git-pat.sh. Two assertions, and
-        # the second is the one that matters: /etc/environment is what an sshd
-        # session reads, and `git credential fill` is what git actually does
-        # with the result. Only the COUNT of password lines is asserted - a
-        # test that printed the credential would put it in CI output.
-        $out = docker run --rm `
-                 -e GIT_PERSONAL_ACCESS_TOKEN=pat-test-token `
-                 $Tag bash -lc 'grep -c "^GIT_PERSONAL_ACCESS_TOKEN=" /etc/environment' 2>&1
-        if ("$(@($out)[-1])".Trim() -ne '1') { throw "GIT_PERSONAL_ACCESS_TOKEN did not reach /etc/environment: $out" }
-
-        $out = docker run --rm `
-                 -e GIT_PERSONAL_ACCESS_TOKEN=pat-test-token `
-                 $Tag bash -lc 'printf "protocol=https\nhost=example.test\n\n" | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | grep -c "^password="' 2>&1
-        if ("$(@($out)[-1])".Trim() -ne '1') { throw "git produced no credential from the configured helper: $out" }
-
-        # And nothing on disk. The helper exists so the token stays in the
-        # environment; credential.helper=store would pass every check above.
-        $out = docker run --rm `
-                 -e GIT_PERSONAL_ACCESS_TOKEN=pat-test-token `
-                 $Tag bash -lc 'printf "protocol=https\nhost=example.test\n\n" | GIT_TERMINAL_PROMPT=0 git credential fill >/dev/null 2>&1; grep -rl pat-test-token ~/.gitconfig ~/.git-credentials 2>/dev/null | sed "s/^/LEAK:/"; echo done' 2>&1
-        if ("$out" -notmatch 'done') { throw "the on-disk check did not run: $out" }
-        if ("$out" -match 'LEAK:') { throw "the token was written to disk: $out" }
-    }
-
-    Test-Step 'copilot is installed and its state directory is the host mount' {
-        # The container half of dep/scripts/check-copilot.sh. The static check can
-        # only assert that the three environment layers AGREE; only a container
-        # can say what a session actually gets, and the two session types below
-        # get their values from different layers.
-        if ($harness -lt 2) { Write-Host "        (CODER_AGENT_HARNESS=$harness - no copilot in $Tag)" -ForegroundColor DarkGray; return }
-        $cop = Join-Path $scratch 'cop'
-        New-Item -ItemType Directory -Force $cop | Out-Null
-        $out = docker run --rm -v "${cop}:/home/coder/.copilot" $Tag bash -lc `
-                 'command -v copilot; echo "HOME=$COPILOT_HOME"; test -w "$COPILOT_HOME" && echo writable' 2>&1
-        if ("$out" -notmatch '/opt/nodetools/bin/copilot') { throw "copilot is not on PATH in a login shell: $out" }
-        if ("$out" -notmatch 'HOME=/home/coder/\.copilot') { throw "COPILOT_HOME is wrong in a login shell: $out" }
-        if ("$out" -notmatch 'writable') { throw "COPILOT_HOME is not writable through the mount: $out" }
-
-        # And the non-login path, which is the one that breaks: `ssh host cmd`
-        # sources no profile at all and sees only /etc/environment.
-        $out = docker run --rm $Tag sh -c `
-                 'grep -E "^COPILOT_(HOME|AUTO_UPDATE)=" /etc/environment' 2>&1
-        if ("$out" -notmatch 'COPILOT_HOME="/home/coder/\.copilot"') {
-            throw "COPILOT_HOME did not reach /etc/environment: $out"
-        }
-        if ("$out" -notmatch 'COPILOT_AUTO_UPDATE="false"') {
-            throw "COPILOT_AUTO_UPDATE did not reach /etc/environment: $out"
-        }
-
-        # The loader actually RUNS. @github/copilot is a 13KB loader plus one
-        # ~160MB platform binary from optionalDependencies, and npm skips a
-        # missing optional dependency without an error - so the loader can be
-        # present, on PATH, and broken. MEASURED (1.0.86) with the platform
-        # package moved aside: `copilot --version` exits 1 with "no platform
-        # package found", so this covers it without naming a node_modules path.
-        #
-        # --version and NOT `copilot version`: MEASURED, the latter blocks on an
-        # update check and hangs indefinitely without egress.
-        $out = docker run --rm $Tag bash -lc `
-                 'copilot --version 2>&1; echo "rc=$?"' 2>&1
-        if ("$out" -notmatch 'rc=0') { throw "copilot will not run: $out" }
-        if ("$out" -notmatch 'Copilot CLI') { throw "copilot --version printed something unexpected: $out" }
-    }
-
-    Test-Step 'agy is installed and its state lands on the host mount' {
-        # The container half of dep/scripts/check-antigravity.sh. Only a
-        # container can say what a session resolves and what the ENTRYPOINT
-        # seeded into the mounted ~/.gemini - the seed is installed at boot, not
-        # in the image, because the mount would hide it.
-        if ($harness -lt 3) { Write-Host "        (CODER_AGENT_HARNESS=$harness - no agy in $Tag)" -ForegroundColor DarkGray; return }
-        $agy = Join-Path $scratch 'agy'
-        New-Item -ItemType Directory -Force $agy | Out-Null
-        $out = docker run --rm -v "${agy}:/home/coder/.gemini" $Tag bash -lc `
-                 'command -v agy; test -w "$HOME/.gemini" && echo writable; jq -e . "$HOME/.gemini/antigravity-cli/settings.json" >/dev/null && echo parsed' 2>&1
-        if ("$out" -notmatch '/usr/local/bin/agy') { throw "agy is not on PATH in a login shell: $out" }
-        if ("$out" -notmatch 'writable') { throw "~/.gemini is not writable through the mount: $out" }
-        # Malformed JSON there is non-fatal at run time (agy logs, uses defaults
-        # and does not rewrite the file), so nothing but a check ever says so.
-        if ("$out" -notmatch 'parsed') { throw "the seeded agy settings.json is missing or unparseable: $out" }
-        if (-not (Test-Path -LiteralPath (Join-Path $agy 'antigravity-cli/settings.json'))) {
-            throw 'the agy seed did not land in the host folder'
-        }
-    }
-
-    Test-Step 'cld and claude keep all of their state in the mounted ~/.claude' {
-        # Without CLAUDE_CONFIG_DIR the CLI writes .claude.json to $HOME, outside
-        # the mount, and `coder clean` loses the sign-in. A bare `claude` must get
-        # it from the environment layers, not only from the cld launcher.
-        if ($harness -lt 4) { Write-Host "        (CODER_AGENT_HARNESS=$harness - no cld in $Tag)" -ForegroundColor DarkGray; return }
-        $cld = Join-Path $scratch 'cld'
-        New-Item -ItemType Directory -Force $cld | Out-Null
-        foreach ($cmd in 'cld', 'claude') {
-            $out = docker run --rm -v "${cld}:/home/coder/.claude" $Tag bash -lc `
-                     "$cmd --version >/dev/null 2>&1; echo rc=`$?; timeout 30 $cmd config list >/dev/null 2>&1; echo homejson=`$(ls -A `"`$HOME`" | grep -c 'json`$'); test -L `"`$HOME/.claude`" && echo LINK" 2>&1
-            if ("$out" -notmatch 'rc=0') { throw "$cmd will not run: $out" }
-            if ("$out" -notmatch 'homejson=0\b') { throw "$cmd wrote a settings file into `$HOME instead of ~/.claude: $out" }
-            if ("$out" -match 'LINK') { throw "~/.claude is a symlink, not the bind mount: $out" }
-        }
-        if (-not (Get-ChildItem -LiteralPath $cld -Force -Filter '*.json')) { throw "cld wrote no settings file into the mounted ~/.claude" }
-
-        # Non-login `ssh host cmd` sees only /etc/environment.
-        $out = docker run --rm $Tag sh -c 'grep -E "^CLAUDE_CONFIG_DIR=" /etc/environment' 2>&1
-        if ("$out" -notmatch 'CLAUDE_CONFIG_DIR="/home/coder/\.claude"') { throw "CLAUDE_CONFIG_DIR did not reach /etc/environment: $out" }
-    }
-
-    Test-Step 'the entrypoint leaves agent config coder-owned at 0755/0644' {
-        # A named volume, because chown and chmod always take there; Docker
-        # Desktop's host bind mounts ignore both, which is why the entrypoint gates
-        # its walk on them taking.
-        $vol = "coder-test-perms-$PID"
-        docker volume create $vol | Out-Null
-        try {
-            $seed = 'mkdir -p /v/sub/deep && echo s > /v/.credentials.json && echo h > /v/sub/hook.sh && echo d > /v/sub/deep/f' +
-                    ' && chmod 0700 /v /v/sub /v/sub/deep && chmod 0600 /v/.credentials.json /v/sub/deep/f && chmod 0700 /v/sub/hook.sh' +
-                    ' && chown -R 0:0 /v'
-            docker run --rm -u 0 --entrypoint sh -v "${vol}:/v" $Tag -c $seed | Out-Null
-            $out = docker run --rm -v "${vol}:/home/coder/.claude" $Tag bash -c `
-                     'cd ~/.claude && stat -c "%a %U %n" . sub sub/deep .credentials.json sub/hook.sh sub/deep/f' 2>&1
-            $want = '755 coder .', '755 coder sub', '755 coder sub/deep',
-                    '644 coder .credentials.json', '755 coder sub/hook.sh', '644 coder sub/deep/f'
-            foreach ($w in $want) {
-                if ("$out" -notmatch [regex]::Escape($w)) { throw "expected '$w' after boot, got: $out" }
-            }
-        } finally {
-            docker volume rm -f $vol | Out-Null
-        }
-    }
-
-    if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
-
-    Test-Step 'the Nerd Font is installed and is the fontconfig default' {
-        # fc-match is the only assertion worth making in here. The font files
-        # being present proves nothing: without fontconfig installed and its
-        # cache built, they are a directory nothing can find - and that failure
-        # is invisible until a Chromium render comes out in tofu.
-        $out = docker run --rm $Tag bash -lc `
-                 'fc-match monospace; coder-font | head -1' 2>&1
-        if ("$out" -notmatch 'CaskaydiaCove') { throw "monospace is not the Nerd Font: $out" }
-        if ("$out" -notmatch '\b36 font file') { throw "expected 36 font files: $out" }
-    }
-
-    # Codex speaks only the Responses API, so these also guard the translator in
-    # coder-genai-compat. Each asks Codex to read a fixture through a tool and
-    # repeats three times in a row: one flaky turn is the failure being hunted.
-    # Keys go by variable name, never by value, so they stay out of docker's argv.
-    function Get-LlmSlot {
-        # @(if ...) not $x = if ...: a one-slot array assigned from an if is unrolled to a string
-        $names = @(if ($env:CODER_LLM_NAMES) { $env:CODER_LLM_NAMES -split ',' })
-        $urls  = @(if ($env:CODER_LLM_URLS)  { $env:CODER_LLM_URLS  -split ',' })
-        $keys  = @(if ($env:CODER_LLM_KEYS)  { $env:CODER_LLM_KEYS  -split ',' })
-        for ($i = 0; $i -lt [Math]::Min($names.Count, $urls.Count); $i++) {
-            [pscustomobject]@{ Name = $names[$i].Trim(); Url = $urls[$i].Trim(); Key = if ($i -lt $keys.Count) { $keys[$i].Trim() } else { '' } }
-        }
-    }
-
-    function Skip-Step([string]$Reason) {
-        throw [System.Management.Automation.ErrorRecord]::new([System.Exception]::new($Reason), 'CoderTestStepSkipped', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)
-    }
-
-    function Invoke-CodexRoundTrip {
-        param([string]$Model)
-        $fixture = Join-Path $scratch "codex-fixture-$([guid]::NewGuid().ToString('N'))"
-        New-Item -ItemType Directory -Force $fixture | Out-Null
-        try {
-            for ($run = 1; $run -le 3; $run++) {
-                $token = "fixture-$([guid]::NewGuid().ToString('N').Substring(0, 12))"
-                Set-Content -LiteralPath (Join-Path $fixture 'token.txt') -Value $token -NoNewline
-                $container = "coder-test-codex-$([guid]::NewGuid().ToString('N').Substring(0, 12))"
-                $result = Invoke-ContainerRun -Container $container -Argument @(
-                    'run', '--rm', '--name', $container,
-                    '-e', 'CODER_LLM_NAMES', '-e', 'CODER_LLM_URLS', '-e', 'CODER_LLM_KEYS', '-e', "CODER_LLM_MODEL=$Model",
-                    '-v', "${fixture}:/fixture:ro", $Tag, 'codex', 'exec', '--skip-git-repo-check',
-                    'Use a shell tool to read the file /fixture/token.txt. Reply with the exact text it contains and nothing else.')
-                if ($result.ExitCode -ne 0) {
-                    throw "run $run of 3: codex exec exited $($result.ExitCode): $($result.Stderr.Trim())"
-                }
-                $reply = @($result.Stdout -split '\r?\n' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }) | Select-Object -Last 1
-                if ($reply -cne $token) {
-                    throw "run $run of 3: final reply was '$reply', expected '$token'"
-                }
-            }
-        } finally {
-            Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-
-    # A slot the machine itself hosts or a LAN box, or any slot that needs no
-    # key. A cloud slot with a key is somebody else's quota, not a local test.
-    function Test-LocalLlmSlot {
-        param($Slot)
-        if (-not $Slot.Key) { return $true }
-        $uri = $null
-        if (-not [Uri]::TryCreate($Slot.Url, [UriKind]::Absolute, [ref]$uri)) { return $false }
-        $uri.Host -match '^(localhost|host\.docker\.internal|\[?::1\]?|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$'
-    }
-
-    New-Item -ItemType Directory -Force $scratch | Out-Null
-
-    Test-Step 'codex exec round-trip through genai' {
-        $slot = Get-LlmSlot | Where-Object { $_.Name -eq 'genai' -and $_.Key } | Select-Object -First 1
-        if (-not $slot) { Skip-Step 'no genai slot with a key in CODER_LLM_NAMES/URLS/KEYS' }
-        $default = (Get-Content -Raw -LiteralPath (Join-Path $repo 'dep/docker/llm/providers/genai.json') | ConvertFrom-Json).default
-        Invoke-CodexRoundTrip -Model "genai/$default"
-    }
-
-    Test-Step 'codex exec round-trip through a local slot' {
-        $probe = 'if [ -n "$PROBE_KEY" ]; then body="$(curl -sf --max-time 5 -H @<(printf "Authorization: Bearer %s\n" "$PROBE_KEY") "${PROBE_URL%/}/models")" || exit 1; ' +
-                 'else body="$(curl -sf --max-time 5 "${PROBE_URL%/}/models")" || exit 1; fi; jq -er ".data[0].id" <<<"$body"'
-        $found = $null
-        foreach ($slot in @(Get-LlmSlot | Where-Object { $_.Name -ne 'genai' -and (Test-LocalLlmSlot $_) })) {
-            $env:PROBE_KEY = $slot.Key
-            try {
-                $id = docker run --rm --entrypoint bash -e "PROBE_URL=$($slot.Url)" -e PROBE_KEY $Tag -c $probe 2>$null
-            } finally {
-                Remove-Item Env:\PROBE_KEY -ErrorAction SilentlyContinue
-            }
-            if ($LASTEXITCODE -eq 0 -and $id) { $found = "$($slot.Name)/$("$id".Trim())"; break }
-        }
-        if (-not $found) { Skip-Step 'no reachable non-genai slot in CODER_LLM_NAMES/URLS/KEYS' }
-        Invoke-CodexRoundTrip -Model $found
-    }
-
-    Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
 }
 finally {
     Pop-Location

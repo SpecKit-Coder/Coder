@@ -1,16 +1,9 @@
 services:
   coder:
-    build:
-      context: .
-      args:
-        WITH_BROWSER: "${WITH_BROWSER:-1}"
-        CODER_AGENT_HARNESS: "${CODER_AGENT_HARNESS:-1}"
-        CODER_HARNESS: "${CODER_HARNESS:-0}"
-        # On a Linux host with native Docker Engine, set these to `id -u` and
-        # `id -g` or the container cannot write to the bind-mounted project.
-        CODER_UID: "${CODER_UID:-1001}"
-        CODER_GID: "${CODER_GID:-1001}"
-    image: coder:latest
+    # Published by Coder-Build to this repository's packages. `docker compose pull` fetches it;
+    # CODER_IMAGE and CODER_IMAGE_TAG come from .env, the same settings `coder` reads.
+    image: "${CODER_IMAGE:-ghcr.io/speckit-coder/coder}:${CODER_IMAGE_TAG:-latest}"
+    pull_policy: missing
     container_name: coder
     ports:
       # Loopback only. Never 0.0.0.0 - that would expose an sshd on every
@@ -23,6 +16,10 @@ services:
     environment:
       CODER_AUTHORIZED_KEYS: "${CODER_AUTHORIZED_KEYS:-}"
       CODER_WORKDIR: "${CODER_WORKDIR:-/work/project}"
+      # Native Linux Docker Engine only: set to `id -u` and `id -g` so the container's coder user
+      # takes your ids at start and can write to the bind-mounted project. Docker Desktop needs neither.
+      CODER_HOST_UID: "${CODER_HOST_UID:-}"
+      CODER_HOST_GID: "${CODER_HOST_GID:-}"
       VISION_PUBLIC_PORT: "${CODER_VISION_PORT:-24022}"
       HARNESS_PUBLIC_PORT: "${CODER_HARNESS_PORT:-26022}"
       CODER_POSH_THEME: "${CODER_POSH_THEME:-}"

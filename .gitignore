@@ -22,13 +22,3 @@ playwright-report/
 # Plan-execution scratch: ledgers, per-task briefs and review diffs.
 # docs/tool-neovim.md already describes this directory as gitignored.
 .superpowers/
-
-# Rust build output
-target/
-
-# Locally built napi addon
-vision/packages/core/*.node
-
-# The cdh web bundle is a build input fetched by dep/scripts/fetch-harness.sh, never committed.
-/coder-harness/*
-!/coder-harness/README.md

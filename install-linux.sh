@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # install-linux.sh - installs the Linux host side for the current user: the
-# `coder` driver, plus the build context `coder rebuild` needs, copied out of
-# this checkout. The twin of install-macos.sh, section for section: source,
+# `coder` driver and the few files it reads beside itself, copied out of this
+# checkout. The twin of install-macos.sh, section for section: source,
 # install, links, .env, PATH, checks, next. Where the two differ, the comment
 # says which Linux fact makes them.
 #
 #     ~/.local/share/posh-codeWrapper/<version>/
 #         bin/coder              the driver (dep/linux/bin/coder)
-#         Dockerfile, .dockerignore, .env.example
-#         dep/docker/...         every COPY source the Dockerfile names
+#         docker-compose.yml     the compose route to the same image
+#         .env.example           the settings template the .env is seeded from
+#         .coder-root            marks the folder as a Coder root
 #         .coder-install.json    where this copy came from
 #     ~/.local/bin/coder, killcoder, nukecoder -> <version>/bin/coder
 #     ~/.config/coder/.env       your settings - seeded once, never overwritten
@@ -16,10 +17,11 @@
 # NO PowerShell anywhere: the driver is bash, and so is this. Docker Engine,
 # bash and openssh-client are the whole prerequisite list.
 #
-# The install folder doubles as a Docker build context, which is why the
-# Dockerfile and dep/docker travel with it: `coder rebuild` from any terminal
-# finds them beside the driver and needs no checkout. Tests, check scripts and
-# docs are for working ON the tool and stay behind.
+# Nothing is built on this machine: the image is built and published by the
+# Coder-Build repository, and `coder pull` (or the first `coder`) fetches it.
+# So the install carries no Dockerfile or build context, only what the driver
+# reads. Tests, check scripts and docs are for working ON the tool and stay
+# behind.
 #
 # Settings do NOT live in the install folder: every run replaces that folder
 # wholesale. The driver reads ~/.config/coder/.env instead, beside its
@@ -30,7 +32,7 @@
 # install working, and other installed versions are removed.
 #
 # dep/scripts/check-linux-host.sh runs this against a scratch HOME and checks
-# the result, including every Dockerfile COPY source.
+# the result, including exactly which files the install carries.
 set -euo pipefail
 
 usage() {
@@ -75,48 +77,23 @@ name='posh-codeWrapper'
 driver_src="$repo/dep/linux/bin/coder"
 
 # Everything an installed copy needs, as checkout path:installed path. ONE
-# list: the copy loop reads it and nothing else decides what ships. dep/docker
-# keeps its checkout-relative path on purpose, so the Dockerfile's
-# `COPY dep/docker/...` lines mean the same thing in both build contexts.
+# list: the copy loop reads it and nothing else decides what ships. All of it
+# files: .coder-root and docker-compose.yml make the install folder a coder
+# root (the driver's ROOT_MARKER), which is how it finds the per-user .env.
 payload=(
     'dep/linux/bin/coder:bin/coder'
-    'Dockerfile:Dockerfile'
-    '.dockerignore:.dockerignore'
+    'docker-compose.yml:docker-compose.yml'
     '.env.example:.env.example'
-    'dep/docker:dep/docker'
-    'vision:vision'
+    '.coder-root:.coder-root'
 )
 
-# The shipped coder-harness build, read by the Dockerfile when CODER_HARNESS=1. A plain checkout has none.
-if [ -d "$repo/coder-harness" ]; then payload+=('coder-harness:coder-harness'); fi
-
-# Desktop litter a checkout picks up and an install should not carry.
-is_noise() {
-    case "$1" in .DS_Store|Thumbs.db|desktop.ini) return 0 ;; esac
-    return 1
-}
-
 # The driver's $INSTALL_MARKER. It is how an installed copy knows it is one,
-# and so reads the per-user .env rather than one beside its Dockerfile.
+# and so reads the per-user .env rather than one beside its docker-compose.yml.
 marker='.coder-install.json'
 
-# Vision's dependencies and build output are rebuilt inside the image, so an install carries sources
-# only. MEASURED 2026-09-30: vision/ ships 60 files, 131,068 bytes (77 KB of it the lockfile); the
-# checkout's node_modules and dist make the same folder 6,898 files and 150 MB. test-results and
-# playwright-report are what an end-to-end run leaves in a checkout, and .gitignore names them too.
 copy_payload_item() { # from to
-    local from="$1" to="$2" f rel
-    if [ -d "$from" ]; then
-        while IFS= read -r -d '' f; do
-            if is_noise "$(basename "$f")"; then continue; fi
-            rel="${f#"$from"/}"
-            mkdir -p "$(dirname "$to/$rel")"
-            cp -p "$f" "$to/$rel"
-        done < <(find "$from" \( -name node_modules -o -name dist -o -name .turbo -o -name test-results -o -name playwright-report \) -type d -prune -o -type f -print0)
-    else
-        mkdir -p "$(dirname "$to")"
-        cp -p "$from" "$to"
-    fi
+    mkdir -p "$(dirname "$2")"
+    cp -p "$1" "$2"
 }
 
 json_escape() { # a JSON string body: backslashes, quotes and control characters
@@ -126,7 +103,7 @@ json_escape() { # a JSON string body: backslashes, quotes and control characters
 # ------------------------------------------------------------------ source --
 step 'source'
 for p in "${payload[@]}"; do
-    [ -e "$repo/${p%%:*}" ] || die "${p%%:*} is missing from $repo. Run install-linux.sh from a complete checkout."
+    [ -f "$repo/${p%%:*}" ] || die "${p%%:*} is missing from $repo. Run install-linux.sh from a complete checkout."
 done
 bash -n "$driver_src" || die "dep/linux/bin/coder does not parse under bash."
 
@@ -212,8 +189,8 @@ else
 fi
 
 # One version at a time. Nothing autoloads here the way PowerShell modules do,
-# but a stale folder is still a second build context somebody can end up
-# pointing CODER_REPO at.
+# but a stale folder is still a second coder root somebody can end up pointing
+# CODER_REPO at.
 if [ -d "$root" ]; then
     for d in "$root"/*; do
         [ -d "$d" ] || continue
@@ -226,8 +203,8 @@ if [ -d "$root" ]; then
 fi
 
 # ------------------------------------------------------------------- links --
-# Symlinks, not copies: the driver finds its build context by resolving its
-# own path through the link, and `ls -l ~/.local/bin/coder` says where the
+# Symlinks, not copies: the driver finds its root (and so the .env) by
+# resolving its own path through the link, and `ls -l ~/.local/bin/coder` says where the
 # code actually lives.
 #
 # A file that is not OUR link is left alone unless --force: Coder's own CLI
@@ -347,7 +324,7 @@ clean=1
 
 # Docker is checked further than on the Mac, because on Linux the failures
 # are ones the user fixes rather than an app to start: a socket they are not
-# allowed to open, and an engine the uid build arg cannot help. Both answers
+# allowed to open, and an engine the uid remap cannot help. Both answers
 # come from the driver just installed, so the installer and `coder` can never
 # disagree about them. A daemon that is merely stopped is not reported here;
 # `coder` says so when it is run.
@@ -360,7 +337,7 @@ elif docker_err="$(docker version --format '{{.Server.Version}}' 2>&1 >/dev/null
     kind="$(bash -c 'source "$1" && engine_kind' _ "$drv" 2>/dev/null || echo unknown)"
     if [ "$kind" != engine ]; then
         clean=0
-        warn "this Docker is '$kind', not native Docker Engine. coder builds its image for your uid only on Docker Engine; how project ownership maps under '$kind' has not been measured with this tool."
+        warn "this Docker is '$kind', not native Docker Engine. coder maps the container user to your uid only on Docker Engine; how project ownership maps under '$kind' has not been measured with this tool."
     fi
 else
     case "$docker_err" in
@@ -405,11 +382,11 @@ if [ "$dryrun" = 0 ]; then
   In any terminal, from any folder:
 
       \${EDITOR:-nano} $env_file     # provider key and settings
-      coder rebuild         # build the coder:latest image for your uid, once
+      coder pull            # fetch the published image (coder also pulls it on first start)
       cd <your project>
       coder                 # start this folder's container and open a shell
 
-  Re-run install-linux.sh after pulling to upgrade. $env_file is never overwritten.
+  Re-run install-linux.sh after a git pull of this checkout to upgrade the tool. $env_file is never overwritten.
 EOF
     bash -c 'source "$1" && show_splash' _ "$target/bin/coder" || true
     echo
