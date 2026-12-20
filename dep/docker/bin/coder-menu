@@ -1,0 +1,216 @@
+#!/bin/bash
+# coder-menu - the splash again, plus every command worth typing.
+#
+# Reached as `menu`, a plain symlink in /usr/local/bin. That is the whole
+# mechanism, and it is worth saying why, because the obvious name was `help`
+# and it does not work: MEASURED, `help` is a bash BUILTIN and a PowerShell
+# FUNCTION, and both outrank a file on PATH however early /usr/local/bin sits
+# in it - a /usr/local/bin/help symlink is invisible to `bash -c help` and to
+# `pwsh -c help`. Claiming that name takes a wrapper in each shell, and a
+# wrapper in /etc/profile.d only ever reaches a LOGIN shell, so `ssh host
+# 'help'` would still have been bash's.
+#
+# `menu` is free in both shells and in this image's package set, so the symlink
+# reaches every session type there is: login shells, `ssh host 'menu'`,
+# `docker exec`, pwsh and sh alike. Keeping it free is the job of
+# dep/scripts/check-menu.sh and of coder-verify, which asserts what the name
+# actually resolves to in the built image rather than trusting that it is still
+# unclaimed.
+#
+# The command TABLE below is hand-maintained and that is deliberate: a list
+# scraped from PATH is 3000 entries of Debian, and one scraped from
+# /usr/local/bin misses pac, pa, nvim and every other thing this
+# image exists for. dep/scripts/check-menu.sh is what keeps it honest - it fails if
+# a dep/docker/bin/coder-* script is neither listed here nor named internal there,
+# and if a banner hint names a command this table does not.
+#
+# Availability is resolved at RUN time rather than baked in, because the image
+# is buildable without some of it (WITH_BROWSER=0 drops page2text and
+# chromium). A command that is listed but absent prints dimmed and says so,
+# which is a better answer than omitting it and leaving you wondering whether
+# you misremembered the name.
+
+set -u
+
+force_plain=0
+show_splash=1
+action=
+usage() {
+    cat <<'EOF'
+coder-menu - the login splash, and every command in this container.
+
+usage: menu [--commands] [--plain]
+       menu --reload
+
+  -c, --commands   skip the splash, print the command list only
+      --plain      no colour (also implied when stdout is not a terminal)
+  -r, --reload     re-run coder-render-codex after a CODER_LLM change
+  -h, --help       this message
+
+`menu` and `coder-menu` are the same command; the short name is a symlink.
+Neither shadows anything - `help` is deliberately left to bash and PowerShell.
+EOF
+}
+
+for a in "$@"; do
+    case "$a" in
+        -c|--commands)     show_splash=0 ;;
+        --plain|--no-color) force_plain=1 ;;
+        -r|--reload)       action=reload ;;
+        -h|--help)         usage; exit 0 ;;
+        *) printf 'coder-menu: unknown option %s\n\n' "$a" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+# ---------------------------------------------------------------- actions ---
+if [ "$action" = reload ]; then
+    if ! command -v coder-render-codex >/dev/null 2>&1; then
+        printf 'coder-menu: coder-render-codex is not installed in this image\n' >&2
+        exit 1
+    fi
+    coder-render-codex || { printf 'coder-menu: coder-render-codex failed - see its messages above\n' >&2; exit 1; }
+    printf 'coder-menu: reloaded. codex reads its models at its next start.\n'
+    exit 0
+fi
+
+# ----------------------------------------------------------------- colour ---
+# Same ladder as coder-banner, and for the same reason: this is printed into an
+# SSH session whose terminal may be anything, and a splash that corrupts the
+# scrollback is worse than a plain one.
+depth=0
+if [ "$force_plain" -eq 0 ] && [ -t 1 ]; then
+    case "${COLORTERM:-}" in
+        truecolor|24bit) depth=24 ;;
+        *) case "${TERM:-}" in
+               *256color*|*-direct) depth=8 ;;
+               dumb|'')             depth=0 ;;
+               *)                   depth=1 ;;
+           esac ;;
+    esac
+fi
+
+ESC=$'\033'
+C() {   # C <r> <g> <b> <xterm256> <ansi16>
+    case "$depth" in
+        24) printf '%s[38;2;%s;%s;%sm' "$ESC" "$1" "$2" "$3" ;;
+        8)  printf '%s[38;5;%sm'       "$ESC" "$4" ;;
+        1)  printf '%s[%sm'            "$ESC" "$5" ;;
+    esac
+}
+R() { [ "$depth" -gt 0 ] && printf '%s[0m' "$ESC"; return 0; }
+
+lbl()  { C 255 197  61 220 33; }   # command names - the banner's label amber
+dim()  { C 110 116 128 244 90; }   # descriptions
+glow() { C  94 234 168 121 32; }   # group headings - the banner's phosphor
+
+# ----------------------------------------------------------------- splash ---
+# CODER_NO_BANNER is stripped, not honoured. That variable suppresses the
+# AUTOMATIC splash at login; this one was asked for by name, and a `menu` that
+# printed nothing because of a setting made months ago is indistinguishable
+# from a broken install.
+if [ "$show_splash" -eq 1 ] && [ -x /usr/local/bin/coder-banner ]; then
+    if [ "$force_plain" -eq 1 ]; then
+        env -u CODER_NO_BANNER /usr/local/bin/coder-banner --plain
+    else
+        env -u CODER_NO_BANNER /usr/local/bin/coder-banner
+    fi
+else
+    printf '\n'
+fi
+
+# ------------------------------------------------------------------ table ---
+# Fields are pipe-separated: probe|name|description.
+#
+#   probe  what to look for on PATH. Usually the same as the name; it differs
+#          where the name shown is a form rather than a binary ("pac auth ...",
+#          "vi / vim / nvim"). A probe of `-` means "do not check" - for the
+#          few entries that are not commands at all.
+#   name   exactly what you type.
+#
+# Keep the groups in rough order of use. dep/scripts/check-menu.sh parses this
+# block, so the marker lines are load-bearing: it reads everything between
+# TABLE_BEGIN and TABLE_END.
+#
+# TABLE_BEGIN
+table() { cat <<'EOF'
+GROUP|Power Platform
+pac|pac|the Power Platform CLI - solutions, environments, plugins
+pac|pac auth create --deviceCode|sign in to Power Platform without a browser
+pa|pa|the Power Apps CLI - canvas apps, code apps
+pa|pa auth login|sign in; prints the auth URL as text (no device code exists)
+
+GROUP|Agents and editors
+codex|codex|the Codex agent, set up with this container's models
+nvim|nvim|the editor; vi and vim resolve to it too
+lazygit|lazygit|git TUI - stage hunks, browse history, rebase
+termide|termide|editor, files, terminal and git in one TUI; `edit` resolves to it too
+
+GROUP|Coder Harness
+cdh|cdh|the Coder Harness CLI
+coder-harness-web|coder-harness-web|start the web UI if needed; prints its URL with the token
+coder-harness-web|coder-harness-web status|whether the web UI runs, and its URL with the token
+coder-harness-web|coder-harness-web stop|stop the web UI; coder-harness-web starts it again
+coder-harness-web|coder-harness-web restart|restart it, with a new token
+
+GROUP|Terminal browsing
+w3m|w3m|the terminal browser the auth flows are meant for
+lynx|lynx|a second terminal browser, when w3m renders a page badly
+links2|links2|a third, with tables and frames
+page2text|page2text|render a JS-heavy page to plain text via headless Chromium
+coder-browser|coder-browser|the $BROWSER shim - prints URLs instead of opening them
+
+GROUP|This container
+coder-menu|menu|this splash and this list
+coder-doctor|coder-doctor|full self-test of the running container
+menu|menu --reload|reload codex's models
+coder-posh-theme|coder-posh-theme --list|every prompt theme in the image
+coder-font|coder-font export|copy the Nerd Font out to install on your host
+coder-verify|coder-verify|the image-integrity checks, as run at build time
+
+GROUP|Runtimes
+node|node|Node.js (npm and npx alongside it)
+dotnet|dotnet|the .NET SDK
+pwsh|pwsh|PowerShell Core
+git|git|git, with the container's credential helper already wired in
+jq|jq|JSON on the command line
+EOF
+}
+# TABLE_END
+
+# 32 columns for the name, the same width coder-banner gives its hints, so the
+# two line up when they are on screen together - which after `menu` they always
+# are. The widest entry is `pac auth create --deviceCode`; anything longer than
+# 31 runs into its own description rather than wrapping, so check-menu.sh
+# measures it.
+#
+# The loop runs in THIS shell - process substitution, not a pipe - because
+# `missing` has to survive it. A `table | while` increments the counter in a
+# subshell and the footer then never prints.
+missing=0
+while IFS='|' read -r probe name desc; do
+    case "$probe" in
+        '')    printf '\n'; continue ;;
+        GROUP) printf '  '; glow; printf '%s\n' "$name"; R; continue ;;
+    esac
+
+    if [ "$probe" = '-' ] || command -v "$probe" >/dev/null 2>&1; then
+        printf '    '; lbl; printf '%-32s' "$name"; R; dim; printf '%s' "$desc"; R; printf '\n'
+    else
+        missing=$((missing + 1))
+        printf '    '; dim; printf '%-32s%s  (not installed)' "$name" "$desc"; R; printf '\n'
+    fi
+done < <(table)
+
+printf '\n  '; dim
+printf 'menu --commands skips the splash · coder-doctor explains anything that looks wrong'
+R; printf '\n'
+# Only when it applies. A standing legend for a state that almost never occurs
+# trains you to skip the line that matters on the one build where it does.
+if [ "$missing" -gt 0 ]; then
+    printf '  '; dim
+    printf '%d dimmed entr%s not in this image - a WITH_BROWSER=0 build drops several' \
+        "$missing" "$([ "$missing" -eq 1 ] && echo 'y is' || echo 'ies are')"
+    R; printf '\n'
+fi
+printf '\n'
+exit 0

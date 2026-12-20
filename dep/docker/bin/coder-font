@@ -1,0 +1,88 @@
+#!/bin/bash
+# coder-font - what font this container has, and how to get it onto the terminal
+# that is actually drawing your prompt.
+#
+# THE POINT OF THIS SCRIPT: a font installed in a container does not render your
+# SSH session. The glyphs you see are drawn by the terminal emulator on YOUR
+# machine, out of YOUR machine's fonts, and nothing in this image can reach
+# that. Baking the pack in still pays for itself twice - headless Chromium uses
+# it, and `coder-font export` drops the .ttf files into the project mount so
+# installing them on the host is a copy rather than another trip to GitHub.
+
+set -u
+
+FONTDIR=/usr/local/share/fonts/NerdFonts
+
+usage() {
+    cat <<'USAGE'
+coder-font                 what is installed, and what fontconfig resolves to
+coder-font list            every font family in the image
+coder-font export [DIR]    copy the .ttf files where you can reach them
+                           (default: $CODER_WORKDIR, i.e. your mounted project)
+
+The export lands in your project folder, which is a bind mount - the files
+appear on the HOST immediately. Install them there:
+
+  Windows   select all, right-click, "Install for all users"
+  macOS     open them in Font Book
+  Linux     cp to ~/.local/share/fonts && fc-cache -f
+
+Then set the terminal's font to "CaskaydiaCove Nerd Font Mono" (Windows
+Terminal, iTerm2, VS Code's terminal.integrated.fontFamily, and so on).
+USAGE
+}
+
+case "${1:-}" in
+    -h|--help|help) usage; exit 0 ;;
+
+    list|--list)
+        if command -v fc-list >/dev/null 2>&1; then
+            fc-list : family | tr ',' '\n' | sed 's/^ *//' | sort -u
+        else
+            echo "coder-font: fontconfig is not installed" >&2; exit 1
+        fi
+        ;;
+
+    export|--export)
+        # Default to the project mount, NOT $PWD: the whole point is to land on
+        # the host side of a bind mount, and $PWD may be anywhere.
+        dest="${2:-${CODER_WORKDIR:-/work}}"
+        if [ ! -d "$FONTDIR" ]; then
+            echo "coder-font: no fonts in $FONTDIR" >&2; exit 1
+        fi
+        out="$dest/nerd-fonts"
+        mkdir -p "$out" || exit 1
+        # A plain `cp -r` would also copy any README the pack ships; only the
+        # font files are useful on the far side. Counted afterwards rather than
+        # in the loop: the loop is the right-hand side of a pipe and so runs in
+        # a subshell, where an incremented counter would be discarded.
+        find "$FONTDIR" -type f \( -name '*.ttf' -o -name '*.otf' \) -print0 2>/dev/null |
+            while IFS= read -r -d '' f; do cp -f "$f" "$out/"; done
+        n=$(find "$out" -type f \( -name '*.ttf' -o -name '*.otf' \) 2>/dev/null | wc -l)
+        if [ "$n" -eq 0 ]; then echo "coder-font: nothing exported" >&2; exit 1; fi
+        printf 'exported %s font file(s) to %s\n' "$n" "$out"
+        printf 'On the host this is your project folder. Install them, then set the\n'
+        printf 'terminal font to "CaskaydiaCove Nerd Font Mono".\n'
+        ;;
+
+    '')
+        n=$(find "$FONTDIR" -type f \( -name '*.ttf' -o -name '*.otf' \) 2>/dev/null | wc -l)
+        printf 'installed   %s font file(s) in %s\n' "$n" "$FONTDIR"
+        if command -v fc-match >/dev/null 2>&1; then
+            printf 'monospace   %s\n' "$(fc-match monospace 2>/dev/null)"
+            printf 'default     %s\n' "$(fc-match sans-serif 2>/dev/null)"
+        else
+            printf 'fontconfig  NOT INSTALLED - nothing in the image can find these\n'
+        fi
+        printf 'prompt      theme %s (CODER_POSH_THEME)\n' "${CODER_POSH_THEME:-<unset>}"
+        printf '\n'
+        printf 'This is the CONTAINER font. Your SSH session is drawn by your own\n'
+        printf 'terminal, out of your own fonts - run `coder-font export` to copy\n'
+        printf 'these out through the project mount and install them there.\n'
+        ;;
+
+    *)
+        echo "coder-font: unknown argument '$1'" >&2
+        usage >&2
+        exit 2 ;;
+esac

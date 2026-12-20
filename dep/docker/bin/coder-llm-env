@@ -1,0 +1,45 @@
+# Sourced (never executed) by the harness launchers. sshd sessions never
+# receive the container environment, so a launcher calls coder_llm_env to get
+# what the renderers left on disk: the key files exported as variables (which
+# keeps the keys out of every rendered config and out of /etc/environment), a
+# NO_PROXY that spares the loopback shim, and the genai compat shim itself,
+# started on demand because nothing supervises it.
+
+coder_llm_routed() {
+    local f
+    for f in "$1"/*.json; do jq -c 'objects' "$f" 2>/dev/null || :; done | jq -es 'map(length) | add > 0' >/dev/null 2>&1
+}
+
+coder_llm_env() {
+    local keydir="${CODER_LLM_KEY_DIR:-/run/coder/llm}"
+    local routes="${CODER_GENAI_COMPAT_ROUTES_DIR:-/run/coder/genai-compat.d}"
+    local port="${CODER_GENAI_COMPAT_PORT:-17447}"
+    local shimlog="${CODER_GENAI_COMPAT_LOG:-/run/coder/genai-compat.log}"
+    local f id np i
+
+    # Node-based CLIs send even http:// requests through the proxy and match
+    # NO_PROXY by exact host, so the loopback shim would otherwise be reached
+    # via the corporate proxy.
+    if [ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}${http_proxy:-}${https_proxy:-}" ]; then
+        np="${NO_PROXY:-${no_proxy:-}}"
+        export NO_PROXY="${np:+$np,}localhost,127.0.0.1" no_proxy="${np:+$np,}localhost,127.0.0.1"
+    fi
+
+    if coder_llm_routed "$routes" && ! curl -sf --noproxy '*' --max-time 1 -o /dev/null "http://127.0.0.1:$port/healthz"; then
+        NODE_USE_ENV_PROXY=1 setsid -f coder-genai-compat >>"$shimlog" 2>&1 </dev/null
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+            curl -sf --noproxy '*' --max-time 1 -o /dev/null "http://127.0.0.1:$port/healthz" && break
+            sleep 0.1
+        done
+        curl -sf --noproxy '*' --max-time 1 -o /dev/null "http://127.0.0.1:$port/healthz" \
+            || echo "coder-llm-env: the genai compat shim did not start - see $shimlog" >&2
+    fi
+
+    for f in "$keydir"/*.key; do
+        [ -r "$f" ] || continue
+        id="${f##*/}"
+        id="${id%.key}"
+        export "CODER_LLM_KEY_$(printf '%s' "$id" | tr 'a-z-' 'A-Z_')=$(cat "$f")"
+    done
+    return 0
+}

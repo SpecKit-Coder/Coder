@@ -1,0 +1,884 @@
+#!/bin/bash
+# In-container self-test. Checks the things that actually break, in the order
+# they break. Run it inside an SSH SESSION - that is where environment
+# propagation fails, and a passing `docker exec` proves nothing about sshd.
+fail=0; warn=0
+ok()   { printf '  \033[32mok\033[0m    %s\n' "$*"; }
+bad()  { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; fail=$((fail+1)); }
+note() { printf '  \033[33mwarn\033[0m  %s\n' "$*"; warn=$((warn+1)); }
+hdr()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+
+hdr "identity"
+uid=$(id -u); usr=$(id -un)
+if [ "$uid" = "0" ]; then
+    bad "running as root - expected the coder user (docker exec needs -u coder)"
+    # STOPS here rather than carrying on, and the reason is not tidiness.
+    #
+    # HOME is /home/coder for a root `docker exec`, and the probes below RUN the
+    # agents - `codex --version` among them. MEASURED (codex 0.162.1): codex
+    # creates tmp/ under CODEX_HOME on any invocation, so a root run leaves
+    # ~/.codex/tmp owned by root. That directory is the ~/.coder/cdx HOST bind
+    # mount, so it then outlives this container, the next image build and
+    # `coder clean`, and every later session meets a directory it cannot write.
+    # A diagnostic that breaks the thing it was run to diagnose is worse than no
+    # diagnostic. coder-verify dodges the same hazard at build time by moving
+    # HOME aside; here the paths under test ARE the user's home, so the only
+    # correct move is to refuse.
+    #
+    # Everything below would be measuring root's session anyway, which is not
+    # the session anyone is asking about.
+    printf '\n  re-run as the coder user:\n'
+    printf '    docker exec -it -u coder <container> coder-doctor\n'
+    printf '    coder doctor          # the wrapper already passes -u coder\n'
+    exit 1
+else
+    ok "user $usr (uid $uid)"
+fi
+# NOT a check. coder-doctor is always a non-interactive, non-login child process
+# - its own `$-` and `login_shell` say nothing about how the session that invoked
+# it was started. The question this used to pretend to answer ("did profile.d
+# run?") is answered properly by the environment-propagation section below.
+case "$-" in
+    *i*) printf '  shell: interactive\n' ;;
+    *)   printf '  shell: non-interactive (normal - this is a script; see environment propagation)\n' ;;
+esac
+
+hdr "toolchain"
+for c in node npm git lazygit jq pac pa codex pwsh oh-my-posh fc-match w3m lynx links2 nvim termide; do
+    if command -v "$c" >/dev/null 2>&1; then ok "$c -> $(command -v $c)"; else bad "$c NOT FOUND"; fi
+done
+# Continue was retired from the image; one still on PATH is a container from an older build.
+command -v cn >/dev/null 2>&1 && bad "cn -> $(command -v cn) - the image runs Codex only; rebuild and recreate the container" \
+    || ok "no cn on PATH (the image runs Codex only)"
+# Installed by CODER_AGENT_HARNESS level, so absent is a normal state here.
+for c in copilot:2 agy:3 cld:4; do
+    n="${c%%:*}"
+    if command -v "$n" >/dev/null 2>&1; then ok "$n -> $(command -v "$n")"
+    else ok "$n not in this image (CODER_AGENT_HARNESS below ${c#*:})"; fi
+done
+# Installed only when the image was built with CODER_HARNESS=1.
+if [ -x /opt/harness/bin/cdh ]; then
+    if command -v cdh >/dev/null 2>&1; then ok "cdh -> $(command -v cdh) ($(cdh --version 2>/dev/null | head -n1))"
+    else bad "cdh is in /opt/harness but not on PATH"; fi
+    if [ -z "${HARNESS_PUBLIC_PORT:-}" ]; then note "no published Harness port: the container predates it (coder clean; coder start)"
+    elif coder-harness-web url >/dev/null 2>&1; then ok "cdh web UI running at 127.0.0.1:$HARNESS_PUBLIC_PORT (coder-harness-web status prints its URL with the token)"
+    else note "cdh web UI is not running at 127.0.0.1:$HARNESS_PUBLIC_PORT (start it with coder-harness-web)"; fi
+else ok "cdh not in this image (CODER_HARNESS below 1)"; fi
+command -v page2text >/dev/null 2>&1 && ok "page2text" || note "page2text absent (built with WITH_BROWSER=0?)"
+
+hdr "versions"
+printf '  node %s | npm %s\n' "$(node -v 2>/dev/null)" "$(npm -v 2>/dev/null)"
+printf '  dotnet %s\n' "$(dotnet --version 2>/dev/null)"
+printf '  pac %s\n' "$(pac help 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -n1)"  # pac has no --version flag
+printf '  pa %s\n' "$(pa --version 2>/dev/null|head -n1)"
+# The binary, not the launcher: the launcher warns when the args file is missing, and that is reported below.
+printf '  codex %s\n' "$(/opt/nodetools/bin/codex --version 2>/dev/null|head -n1)"
+# The FLAG here is load-bearing, and it is the reason this line has no timeout.
+# MEASURED (copilot 1.0.86, egress black-holed): `copilot --version` makes no
+# request at all - rc 0 in 0.45s - while `copilot version` blocks on an update
+# check and HANGS INDEFINITELY with no egress. doctor is what you run when the
+# container is already misbehaving, i.e. when the network is the prime suspect,
+# so `copilot version` here would hang the diagnostic AND `dep/scripts/build.ps1`,
+# which runs doctor as its smoke step. See docs/tool-copilot.md.
+command -v copilot >/dev/null 2>&1 && printf '  copilot %s\n' "$(copilot --version 2>/dev/null|head -n1)"
+printf '  pwsh %s\n' "$(pwsh -NoLogo -NoProfile -c '$PSVersionTable.PSVersion.ToString()' 2>/dev/null)"
+printf '  nvim %s\n' "$(nvim --version 2>/dev/null | head -n1)"
+# lazygit prints one long line: commit=..., version=0.65.1, os=..., git version=...
+# Two fields are worth showing - its own version, and the git it resolved,
+# which is NOT always /usr/bin/git once a user puts something on PATH.
+#
+# The first grep is ANCHORED on a field boundary on purpose. A bare
+# `version=[^,]+` also matches the tail of `git version=`, so it returns TWO
+# lines and printf renders them as
+#     lazygit 0.65.1
+#     2.39.5 (git 2.39.5)
+# which reads as a broken doctor rather than a bad grep.
+printf '  lazygit %s (git %s)\n' \
+    "$(lazygit --version 2>/dev/null | grep -oE '(^|,) *version=[^,]+' | cut -d= -f2)" \
+    "$(lazygit --version 2>/dev/null | grep -oE 'git version=[^,]+' | cut -d= -f2)"
+# No literal prefix: `termide --version` already starts with its own name, so
+# it prints as "  termide 0.35.0 (b1400585)".
+printf '  %s\n' "$(termide --version 2>/dev/null | head -n1)"
+# Same class of trap as the copilot line above, one spelling along. MEASURED
+# (agy 1.2.7, docs/tool-antigravity.md, "`agy -p` blocks for 60s"):
+# `agy --version` short-circuits before flag parsing - rc 0 in 0.068s, no
+# connection, nothing written - while `agy -p` with no credentials prints an
+# authorization URL and waits a full minute for a pasted code before it fails.
+# So --version is the only agy spelling this script may ever run.
+command -v agy >/dev/null 2>&1 && printf '  agy %s\n' "$(agy --version 2>/dev/null | head -n1)"
+
+hdr "environment propagation"
+case ":$PATH:" in *:/opt/pac:*) ok "/opt/pac on PATH" ;; *) bad "/opt/pac MISSING from PATH - profile.d did not run" ;; esac
+[ -n "${DOTNET_ROOT:-}" ] && ok "DOTNET_ROOT=$DOTNET_ROOT" || bad "DOTNET_ROOT unset"
+[ -z "${CONTINUE_GLOBAL_DIR:-}" ] && ok "CONTINUE_GLOBAL_DIR unset" \
+    || bad "CONTINUE_GLOBAL_DIR=$CONTINUE_GLOBAL_DIR - nothing in the image reads it any more; recreate the container"
+[ ! -e /etc/continue ] && ok "no /etc/continue" || bad "/etc/continue exists - the image runs Codex only"
+[ -n "${CODER_WORKDIR:-}" ] && ok "CODER_WORKDIR=$CODER_WORKDIR" || note "CODER_WORKDIR unset (not launched by the wrapper?)"
+# Same reasoning as coder-verify: assert the charmap, not the variable. A
+# session that inherited a bogus LANG from the client lands here.
+case "$(locale charmap 2>/dev/null)" in
+    UTF-8) ok "locale ${LANG:-<unset>} -> charmap UTF-8" ;;
+    *)     bad "locale ${LANG:-<unset>} -> charmap $(locale charmap 2>/dev/null) - TUIs will draw mojibake" ;;
+esac
+# copilot ships a self-updater that rewrites its own install under /opt/nodetools.
+# That path is IMAGE state, not a volume: an update survives until the container is recreated
+# and then silently vanishes, so the version you debugged is not the version you
+# get back. Pinned in the image, moved by a rebuild.
+if command -v copilot >/dev/null 2>&1; then
+    [ "${COPILOT_AUTO_UPDATE:-}" = "false" ] && ok "COPILOT_AUTO_UPDATE=false (copilot pinned to the image)" \
+        || note "COPILOT_AUTO_UPDATE='${COPILOT_AUTO_UPDATE:-<unset>}' - copilot will self-update over the image build"
+    # Where it points, not whether it is set: anywhere but the mounted ~/.copilot
+    # is container overlay, and the next `coder clean` discards the sign-in with
+    # nothing failing at the time. Whether it is mounted is checked further down.
+    case "${COPILOT_HOME:-}" in
+        "$HOME/.copilot") ok "COPILOT_HOME=$COPILOT_HOME" ;;
+        '') note "COPILOT_HOME unset - copilot picks its own default, which may not be the mounted ~/.copilot" ;;
+        *)  note "COPILOT_HOME=$COPILOT_HOME is not the mounted ~/.copilot - the sign-in will not survive a recreate" ;;
+    esac
+fi
+if command -v cld >/dev/null 2>&1; then
+    case "${CLAUDE_CONFIG_DIR:-}" in
+        "$HOME/.claude") ok "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" ;;
+        '') note "CLAUDE_CONFIG_DIR unset - a bare claude keeps .claude.json in \$HOME, outside the mounted ~/.claude" ;;
+        *)  note "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR is not the mounted ~/.claude - the sign-in will not survive a recreate" ;;
+    esac
+    # A leftover from a run without the variable; it lives on container overlay and goes with the next recreate.
+    [ -e "$HOME/.claude.json" ] \
+        && note "$HOME/.claude.json exists outside the mount - move it into ~/.claude if it is newer, or it is lost on recreate"
+fi
+# Test what git RESOLVES and then that the result EXISTS. Git consults
+# GIT_EDITOR, core.editor, VISUAL (capable terminals only), EDITOR, and finally
+# its compiled default - and the pre-existing failure is the case where that
+# last step succeeds and names a binary that is not installed. A check on the
+# variable would have called that healthy.
+#
+# `git var` exits 128 and prints nothing usable under TERM=dumb, so an empty
+# result is a failure rather than an unset setting.
+_ge="$(git var GIT_EDITOR 2>/dev/null)"
+case "$_ge" in
+    '')   bad "git cannot resolve an editor at all (TERM=${TERM:-<unset>}) - git commit with no -m fails" ;;
+    true) bad "git editor is 'true' - git commit with no -m would appear to succeed with an empty message" ;;
+    *)    if command -v "${_ge%% *}" >/dev/null 2>&1; then ok "git editor: $_ge"
+          else bad "git editor '$_ge' is not on PATH - git commit with no -m fails with 'cannot run editor'"; fi ;;
+esac
+unset _ge
+# Not "is LG_CONFIG_FILE set" - every file it names has to EXIST, or lazygit
+# exits 1 before drawing anything. That is the failure this check is for, and
+# the variable being set is exactly the state in which it happens. Same spirit
+# as the coder-posh-theme check at :469-481: test the resolver, not a variable.
+if [ -n "${LG_CONFIG_FILE:-}" ]; then
+    _miss=''
+    _ifs="$IFS"; IFS=','
+    for _f in $LG_CONFIG_FILE; do
+        [ -r "$_f" ] || _miss="$_miss $_f"
+    done
+    IFS="$_ifs"
+    if [ -z "$_miss" ]; then
+        ok "LG_CONFIG_FILE resolves ($LG_CONFIG_FILE)"
+    else
+        bad "LG_CONFIG_FILE names unreadable file(s):$_miss - lazygit exits 1 with 'stat ...: no such file or directory'"
+    fi
+    unset _miss _ifs _f
+else
+    note "LG_CONFIG_FILE unset - lazygit will use ~/.config/lazygit/config.yml alone and the image defaults will not apply"
+fi
+# Certificate verification is deliberately DISABLED for git in this image
+# (dep/docker/entrypoint.sh, next to safe.directory), so report it rather than
+# leaving it to be discovered. A check that is off and silent is the one that
+# gets forgotten - and a later "why did the image stop rejecting bad certs"
+# starts here instead of in a packet capture.
+#
+# Read GLOBALLY and not through the repo: the global value is the one the
+# entrypoint owns and the one every new clone inherits. A repo that overrides
+# it says so in its own config, which is the case this line is not claiming to
+# cover. `git config --get` EXITS 1 on an unset key rather than printing an
+# empty line, so the || true is what makes the '' arm below reachable instead
+# of leaving a stray non-zero status behind the assignment.
+#
+# note, never bad: it is the configured intent of this image, not a fault.
+_sv="$(git config --global --get http.sslVerify 2>/dev/null || true)"
+case "$_sv" in
+    false|0|off|no) note "git certificate verification is OFF (global http.sslVerify=$_sv) - https remotes are NOT authenticated, by design in dep/docker/entrypoint.sh" ;;
+    '')             ok "git verifies server certificates (global http.sslVerify unset - git's default is on)" ;;
+    *)              ok "git verifies server certificates (global http.sslVerify=$_sv)" ;;
+esac
+unset _sv
+# Test what lazygit will actually hit, the way the prompt check at :469-481
+# tests coder-posh-theme rather than testing that a theme file exists.
+#
+# There is no /etc/gitconfig in this image and ~/.gitconfig carries only
+# safe.directory and http.sslVerify (see dep/docker/entrypoint.sh) - no identity, so
+# user.name and user.email come from the MOUNTED PROJECT and from nowhere else.
+# lazygit resolves it exactly as git does.
+#
+# A note and never a FAIL: it depends on what the user mounted, not on the
+# image, and a container is perfectly healthy without it - the same reasoning
+# that makes CODER_WORKDIR a note at :79.
+_wd="${CODER_WORKDIR:-$PWD}"
+if git -C "$_wd" rev-parse --git-dir >/dev/null 2>&1; then
+    _gn="$(git -C "$_wd" config user.name 2>/dev/null)"
+    _gm="$(git -C "$_wd" config user.email 2>/dev/null)"
+    if [ -n "$_gn" ] && [ -n "$_gm" ]; then
+        ok "git identity: $_gn <$_gm>"
+    else
+        note "no git identity in $_wd (name='${_gn:-<unset>}' email='${_gm:-<unset>}') - lazygit stages and diffs fine, 'c' to commit fails"
+        printf '        %s\n' "git -C \"$_wd\" config user.email you@example.com   # in the project - this is on the bind mount and persists"
+        printf '        %s\n' "--global writes ~/.gitconfig, which is container overlay, NOT a volume - lost on recreate"
+    fi
+    unset _gn _gm
+else
+    note "$_wd is not a git repository - lazygit will not open here"
+fi
+unset _wd
+
+# The personal access token, and - more to the point - whether GIT can get at
+# it. Same philosophy as the editor and prompt checks: exercise the RESOLVER,
+# because every interesting failure here leaves the variable looking fine.
+#
+# `git credential fill` is the real path. It reads ~/.gitconfig, runs whatever
+# credential.helper names, and reports what git would actually send - so it
+# catches an unwired helper, a helper that is not executable, and a token that
+# reached the container and not this session, all of which look identical from
+# `echo $GIT_PERSONAL_ACCESS_TOKEN` in the wrong shell.
+#
+# GIT_TERMINAL_PROMPT=0 is what keeps this from being a doctor that HANGS:
+# with no helper answering, `fill` otherwise stops and asks the terminal for a
+# username. With it, git gives up and exits non-zero, which is the answer.
+#
+# Only the COUNT of password lines is ever captured. `fill` prints the
+# credential on stdout, and a diagnostic people paste into chat must not.
+_pat_helper="$(git config --global --get credential.helper 2>/dev/null || true)"
+_pat_n="$(printf 'protocol=https\nhost=coder-doctor.invalid\n\n' \
+          | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null \
+          | grep -c '^password=' || true)"
+if [ "${_pat_n:-0}" -gt 0 ]; then
+    ok "git has a personal access token for https remotes (GIT_PERSONAL_ACCESS_TOKEN via $_pat_helper)"
+    printf '        %s\n' "lazygit shells out to git, so its fetch/pull/push use the same token"
+elif [ -n "${GIT_PERSONAL_ACCESS_TOKEN:-}" ]; then
+    # The variable is HERE and git still could not produce a credential, so the
+    # helper is the broken half - not the environment.
+    bad "GIT_PERSONAL_ACCESS_TOKEN is set but git produced no credential - credential.helper='${_pat_helper:-<unset>}'"
+    [ -x /usr/local/bin/coder-git-credential ] \
+        || printf '        %s\n' "/usr/local/bin/coder-git-credential is not executable"
+elif [ -n "$_pat_helper" ]; then
+    note "no GIT_PERSONAL_ACCESS_TOKEN in this session - https remotes will prompt (helper is wired: $_pat_helper)"
+    printf '        %s\n' "set it in .env and RECREATE - a container keeps the environment it was created with"
+else
+    bad "no credential.helper in ~/.gitconfig - the entrypoint did not run, so GIT_PERSONAL_ACCESS_TOKEN cannot reach git"
+fi
+unset _pat_helper _pat_n
+
+hdr "browser shim"
+if [ "${BROWSER:-}" = "/usr/local/bin/coder-browser" ]; then
+    ok "BROWSER=$BROWSER"
+else
+    bad "BROWSER='${BROWSER:-<unset>}' - expected /usr/local/bin/coder-browser"
+fi
+case "${BROWSER:-}" in
+    *xdg-open*) bad "BROWSER contains 'xdg-open' - npm open WILL blank it and fall back to w3m" ;;
+esac
+x=$(command -v xdg-open 2>/dev/null)
+[ "$x" = "/usr/local/bin/xdg-open" ] && ok "xdg-open -> $x" || bad "xdg-open resolves to '${x:-<none>}'"
+[ -x /usr/local/bin/coder-browser ] && ok "coder-browser executable" || bad "coder-browser not executable"
+
+hdr "menu"
+# The runtime half. coder-verify proves the image ships the link; what it
+# cannot see is THIS session's PATH, which is the whole question for a command
+# that is nothing but a file on it - and PATH is exactly what differs between
+# `coder ssh`, `ssh host 'cmd'` and a bare `docker exec`.
+[ -x /usr/local/bin/coder-menu ] && ok "coder-menu executable" \
+    || bad "coder-menu not executable - menu is a permission error"
+
+m=$(command -v menu 2>/dev/null)
+case "$m" in
+    /usr/local/bin/menu) ok "menu -> $m" ;;
+    '') bad "menu is not on PATH in this session - /usr/local/bin is missing from it (see environment propagation above)" ;;
+    *)  bad "menu resolves to '$m', not /usr/local/bin/menu - something on PATH has claimed the name" ;;
+esac
+
+# The name this command deliberately does NOT use, checked because taking it
+# back would be a silent regression: `help` belongs to bash and to PowerShell,
+# and coder-menu's header explains why trying to own it costs two wrappers and
+# still misses `ssh host 'help'`.
+case "$(builtin help read 2>&1)" in
+    *read*) ok "bash's own 'help' is untouched" ;;
+    *)      note "'help read' no longer reaches bash's builtin - something in this session has claimed the name" ;;
+esac
+
+hdr "secret service (pac token cache)"
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then ok "D-Bus session bus present"; else note "no D-Bus session bus"; fi
+if command -v secret-tool >/dev/null 2>&1; then
+    if printf 'x' | secret-tool store --label=coder-doctor coder doctor >/dev/null 2>&1 \
+       && [ "$(secret-tool lookup coder doctor 2>/dev/null)" = "x" ]; then
+        ok "secret-tool round-trip works"
+        secret-tool clear coder doctor >/dev/null 2>&1 || true
+    else
+        # The keyring recipe was established against an SSH login shell (see the
+        # comment block in coder-keyring-init). A bare `docker run` has no PAM
+        # session, so a failure there says nothing about the real path.
+        if [ -n "${SSH_CONNECTION:-}" ]; then
+            note "secret-tool round-trip FAILED in an SSH session - pac will fall back to a file cache (test: pac auth create --deviceCode)"
+        else
+            note "secret-tool round-trip FAILED - only meaningful over ssh; re-run this in an SSH session before worrying"
+        fi
+    fi
+else
+    note "secret-tool absent"
+fi
+# pgrep -c PRINTS 0 and EXITS 1 when nothing matches, so `|| echo 0` appended a
+# second line and [ gets "0\n0" -> "integer expression expected".
+n=$(pgrep -c gnome-keyring-d 2>/dev/null) || n=0
+[ "$n" -gt 3 ] && note "$n gnome-keyring daemons - one leaks per session"
+
+hdr "persistence"
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+for d in "$CODEX_DIR" "$HOME/.local/share/Microsoft" "$HOME/.local/share/keyrings" \
+         "$HOME/.npm" "$HOME/.nuget"; do
+    if [ -d "$d" ] && [ -w "$d" ]; then ok "writable $d"; else bad "not writable: $d"; fi
+done
+# codex's tmp/ is checked below the parent because a stray root run of codex
+# poisons it while the parent stays writable (see the identity note), and it
+# only exists once codex has run.
+if [ -e "$CODEX_DIR/tmp" ] && [ ! -w "$CODEX_DIR/tmp" ]; then
+    bad "not writable: $CODEX_DIR/tmp (owner $(stat -c %U "$CODEX_DIR/tmp" 2>/dev/null)) - codex cannot keep its helper files"
+fi
+# Deliberately NOT in the loop above: that loop is about paths that MUST survive
+# a restart, and this one must not. /run is container overlay, so the runtime
+# directory is per-boot by design. What matters here is mode and ownership.
+#
+# note, not bad: nothing in this image breaks without it. The one consumer is
+# termide, which falls back rather than failing - and the fallback is the
+# problem, because it lands on the coder-secrets NAMED VOLUME shared by every
+# project container. A container started with --entrypoint legitimately has
+# neither the directory nor the variable.
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -w "$XDG_RUNTIME_DIR" ]; then
+    case "$(stat -c '%a %U' "$XDG_RUNTIME_DIR" 2>/dev/null)" in
+        "700 $(id -un)") ok "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR (0700, owned)" ;;
+        *)               note "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR is $(stat -c '%a %U' "$XDG_RUNTIME_DIR" 2>/dev/null), expected 700 $(id -un)" ;;
+    esac
+else
+    note "XDG_RUNTIME_DIR unset or unwritable - termide --detached still works, but its socket falls back to ~/.local/share/termide/run on the shared coder-secrets volume"
+fi
+
+hdr "agent config (~/.coder on the host)"
+# Unmounted, an agent's config dir is container overlay and the next `coder
+# clean` discards its sign-in with nothing failing at the time. A container
+# created before the level changed has the old set of mounts.
+for a in "copilot:$HOME/.copilot:cop" \
+         "codex:$HOME/.codex:cdx" "codex:$HOME/.agents:agents" \
+         "agy:$HOME/.gemini:agy" "cld:$HOME/.claude:cld"; do
+    n="${a%%:*}" rest="${a#*:}"
+    d="${rest%:*}" h="${rest##*:}"
+    command -v "$n" >/dev/null 2>&1 || continue
+    if mountpoint -q "$d" 2>/dev/null; then
+        if [ -w "$d" ]; then ok "$d <- ~/.coder/$h ($n)"
+        else bad "$d is mounted from ~/.coder/$h but not writable by $(id -un)"; fi
+        # Docker Desktop mounts that ignore chown or chmod (0777, or not owned by us) give nothing to compare.
+        [ "$(stat -c '%a %U' "$d" 2>/dev/null)" = "755 $(id -un)" ] || continue
+        off=$(find "$d" \( ! -user "$(id -un)" \
+                        -o \( -type d ! -perm 0755 \) \
+                        -o \( -type f -perm /111 ! -perm 0755 \) \
+                        -o \( -type f ! -perm /111 ! -perm 0644 \) \) \
+                   -printf '%m %u %p\n' 2>/dev/null | head -n 5)
+        if [ -n "$off" ]; then
+            note "$d has entries off the coder-owned 0755/0644 policy (the entrypoint resets them at boot):"
+            printf '%s\n' "$off" | sed 's/^/        /'
+        fi
+    elif [ -L "$d" ]; then
+        bad "$d is a symlink to $(readlink "$d") - it must be the ~/.coder/$h bind mount itself"
+    else
+        note "$d is not mounted from ~/.coder/$h - $n state is lost on recreate; run: coder clean; coder start"
+    fi
+done
+unset a n rest d h off
+
+# Placed here, after persistence, because both of its checks are about state on
+# a volume and state in the runtime directory, which is what the section above
+# is about.
+hdr "termide"
+if command -v termide >/dev/null 2>&1; then
+    # The runtime half of the `edit` link, and inside this guard because a
+    # build without termide should say so once, not twice. coder-verify proves
+    # the image SHIPS the link; what it cannot see is THIS session's PATH,
+    # which is the whole question for a command that is nothing but a file on
+    # it - and PATH is exactly what differs between `coder ssh`,
+    # `ssh host 'cmd'` and a bare `docker exec`.
+    _e=$(command -v edit 2>/dev/null)
+    case "$_e" in
+        /usr/local/bin/edit) ok "edit -> $_e (TermIDE)" ;;
+        '') bad "edit is not on PATH in this session, though termide is - /usr/local/bin is missing from it (see environment propagation above)" ;;
+        *)  bad "edit resolves to '$_e', not /usr/local/bin/edit - something on PATH has claimed the name" ;;
+    esac
+    unset _e
+
+    TCFG="$HOME/.config/termide/config.toml"
+    if [ -f "$TCFG" ]; then
+        # The LOADER, not `test -f`. A config that exists and does not load is
+        # the failure worth reporting, and it is invisible otherwise: MEASURED,
+        # a bare `termide --diagnostics` says "layered (defaults + global +
+        # project) parses OK" and exits 0 with a garbage global config, because
+        # the loader falls back to defaults in silence. The --config form is
+        # the only one that names the file and fails on it.
+        if termide --config "$TCFG" --diagnostics >/dev/null 2>&1; then
+            # Scoped to [general], and NOT the first `theme =` in the file.
+            # MEASURED: a key at the top level is IGNORED by termide, and its
+            # own doc/en/themes.md demonstrates the top-level form - so a user
+            # who copies `theme = "dracula"` out of upstream docs onto line 1
+            # has a file whose first match is the one termide throws away.
+            # Reading it would make this line confirm the exact misconception
+            # the shipped config.toml is written to prevent.
+            _th=$(sed -n '/^[[:space:]]*\[general\]/,/^[[:space:]]*\[/{
+                      s/^[[:space:]]*theme[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p
+                  }' "$TCFG" | head -n1)
+            ok "termide config loads ($TCFG${_th:+, theme $_th})"
+            unset _th
+        else
+            bad "termide config does NOT load: $(termide --config "$TCFG" --diagnostics 2>&1 | sed -n 's/^ *✗ *//p' | sed 's/^load: //' | head -n1)"
+        fi
+    else
+        note "no $TCFG - the entrypoint installs one on first boot (--entrypoint bypasses it)"
+    fi
+    # The prerequisite tested end to end rather than read back. Checking that
+    # XDG_RUNTIME_DIR is merely SET proves nothing: termide creates
+    # $XDG_RUNTIME_DIR/termide/ itself and gives up if it cannot. So run the
+    # thing - but only when the variable is set, which is a correction to
+    # docs/tool-termide.md Task 3.
+    #
+    # MEASURED, and it is why: with the variable unset, `termide
+    # --list-sessions` does not merely REPORT the fallback, it CREATES
+    # ~/.local/share/termide/run - on the coder-secrets NAMED VOLUME, shared by
+    # every project container and surviving `coder clean`. Running it
+    # unconditionally would make this diagnostic cause the exact condition it
+    # exists to warn about, on the one container where the warning applies.
+    #
+    # MEASURED otherwise: exit 0 whether or not any session exists, no TTY
+    # needed; exit 1 printing "Failed to create <dir>/termide ... Permission
+    # denied" when the runtime dir is not writable; and given a runtime dir
+    # whose parents do not exist, termide creates the whole chain itself.
+    #
+    # note, not bad: only termide wants a runtime dir, and a container started
+    # with --entrypoint legitimately has no /run/user/1001 at all.
+    #
+    # No pipe into `grep -q` anywhere: this script is read by people who copy
+    # lines out of it into the Dockerfile, where SHELL sets -o pipefail and a
+    # producer outliving grep's first match exits 141 (AGENTS.md:79-84). The
+    # `grep -c .` below consumes its whole input, so it is safe either way.
+    if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+        note "XDG_RUNTIME_DIR unset - NOT running --list-sessions, because that would create the fallback ~/.local/share/termide/run on the shared coder-secrets volume (docs/tool-prerequisites.md Task 3)"
+    elif _ts=$(termide --list-sessions 2>&1); then
+        case "$_ts" in
+            "No detached sessions"*)
+                ok "detached sessions usable ($XDG_RUNTIME_DIR, none running)" ;;
+            *)  ok "detached sessions usable ($(printf '%s\n' "$_ts" | tail -n +2 | grep -c .) running)" ;;
+        esac
+    else
+        note "termide --list-sessions failed - detached sessions unavailable: $(printf '%s\n' "$_ts" | head -n1)"
+    fi
+    unset _ts
+else
+    note "termide not installed"
+fi
+
+hdr "llm slots"
+# The entrypoint appends CODER_WORKDIR to /etc/environment on every boot, so its
+# absence means this container was started with --entrypoint and NONE of the
+# entrypoint's work (rendering the agents' config) has happened.
+# The checks below stay FAILs - in a real session they are real - but without
+# this line they read as a broken image rather than a bypassed entrypoint.
+# The same knob coder-persist-env takes, and for the same reason: it lets this
+# section be driven against a fixture instead of the host's real file.
+ENVFILE="${CODER_ENV_FILE:-/etc/environment}"
+if ! grep -q '^CODER_WORKDIR=' "$ENVFILE" 2>/dev/null; then
+    note "the entrypoint has not run in this container (--entrypoint bypasses it);"
+    printf '        %s\n' "nothing below was rendered yet - retry as: docker run --rm coder:latest coder-doctor"
+fi
+ROUTES_DIR="${CODER_GENAI_COMPAT_ROUTES_DIR:-/run/coder/genai-compat.d}"
+# Earlier files win a conflicting id, as in the shim, so they are merged last.
+routes_json() { local f; for f in "$ROUTES_DIR"/*.json; do jq -c 'objects' "$f" 2>/dev/null || :; done | jq -s 'reverse | add // {}'; }
+ROUTES="$(routes_json)"
+KEYDIR="${CODER_LLM_KEY_DIR:-/run/coder/llm}"
+PORT="${CODER_GENAI_COMPAT_PORT:-17447}"
+CODEX_ARGS="${CODER_CODEX_ARGS_DIR:-/run/coder/codex}/args"
+# Only the codex renderer writes route files; another one is left by a boot of an older image.
+stray=''
+for f in "$ROUTES_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    case "${f##*/}" in codex.json) ;; *) stray="$stray ${f##*/}" ;; esac
+done
+[ -z "$stray" ] && ok "route files come from codex only" \
+    || bad "route file(s) from a renderer this image no longer has:$stray in $ROUTES_DIR - recreate the container (coder clean; coder start)"
+unset stray
+
+# Rendering is NOT reaching. The overrides can list every slot while each prompt
+# fails, so every rendered slot is probed here: its base_url parses and
+# <upstream>/models answers - the same request the renderers use to discover
+# models, so a slot showing only the placeholder 'default' model is explained
+# here too. A translated slot's base_url is the loopback shim, so its upstream
+# comes from the route files.
+if [ -s "$CODEX_ARGS" ]; then
+    while IFS=$'\t' read -r id base; do
+        url="$(jq -r --arg id "$id" '.[$id].url // empty' <<<"$ROUTES" 2>/dev/null)"
+        [ -n "$url" ] || url="$base"
+        case "$url" in
+            http://*|https://*) ;;
+            "") bad "$id: base_url is empty - every prompt fails before it leaves the container"; continue ;;
+            *)  bad "$id: base_url '$url' has no http(s):// scheme"; continue ;;
+        esac
+        case "$url" in *chat/completions*)
+            note "$id: URL ends in /chat/completions - the agents append their own path; use the /v1 root" ;;
+        esac
+        keyfile="$KEYDIR/$id.key"
+        if [ -r "$keyfile" ]; then
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+                        -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$keyfile")") "${url%/}/models" 2>/dev/null)
+        else
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${url%/}/models" 2>/dev/null)
+        fi
+        case "$code" in
+            200)     ok "$id: ${url%/}/models answers" ;;
+            401|403) bad "$id: ${url%/}/models answered $code - the key in its CODER_LLM_KEYS slot was rejected (or is missing)" ;;
+            000|"")  note "$id: $url is unreachable from the container - is the server up, and listening on 0.0.0.0? (use host.docker.internal, not localhost)" ;;
+            *)       note "$id: ${url%/}/models answered HTTP $code" ;;
+        esac
+    done < <(sed -n 's/^-c model_providers\.coder-\([^.]*\)\.base_url="\(.*\)"$/\1\t\2/p' "$CODEX_ARGS")
+fi
+
+# The shim is the only reason an agent can hold a conversation or call a tool
+# against the Gen AI gateway. Its absence is not cosmetic, but it is started
+# lazily by the codex launcher, so "not running yet" is normal
+# before the first start.
+if [ "$(jq -r 'length' <<<"$ROUTES" 2>/dev/null || echo 0)" != 0 ]; then
+    node --check /usr/local/bin/coder-genai-compat 2>/dev/null \
+        && ok "coder-genai-compat parses (routes: $(jq -r 'keys | join(", ")' <<<"$ROUTES"))" \
+        || bad "coder-genai-compat does NOT parse - genai slots cannot work"
+    shim_up=false
+    if curl -sf --noproxy '*' --max-time 2 -o /dev/null "http://127.0.0.1:$PORT/healthz"; then
+        shim_up=true
+        ok "genai compat shim answering on 127.0.0.1:$PORT"
+    else
+        note "genai compat shim not running on 127.0.0.1:$PORT - the next codex start begins it (log: /run/coder/genai-compat.log)"
+    fi
+    while IFS=$'\t' read -r id url flat; do
+        if $shim_up; then
+            ok "shim route $id -> ${url%/} (flatten $flat)"
+        else
+            note "shim route $id -> ${url%/} (flatten $flat) is not served yet"
+        fi
+    done < <(jq -r 'to_entries[] | [.key, .value.url, (.value.flatten == true)] | @tsv' <<<"$ROUTES" 2>/dev/null)
+    unset shim_up
+    case "${CODER_GENAI_COMPAT_TEXT_PROTOCOL:-v2}" in
+        v1) note "CODER_GENAI_COMPAT_TEXT_PROTOCOL=v1 - Codex's genai requests use the framing measured to be refused (docs/gateway-notes.md)" ;;
+        *)  ok "shim text protocol for Codex: v2" ;;
+    esac
+    _trace="${CODER_GENAI_COMPAT_TRACE_DIR:-/run/coder/genai-compat.trace}"
+    if [ -d "$_trace" ]; then
+        note "shim tracing is ON: every request and reply is kept in $_trace (newest 50) - rm -r it to stop"
+    else
+        ok "shim tracing off (mkdir $_trace to record what the gateway is sent and answers)"
+    fi
+    unset _trace
+fi
+
+hdr "agent (codex)"
+codexbin="$(command -v codex 2>/dev/null)"
+[ "$codexbin" = /usr/local/bin/codex ] && ok "codex -> the launcher (keys and the CA come from it)" \
+    || bad "codex resolves to '${codexbin:-<none>}', not the /usr/local/bin/codex launcher - keys stay unresolved and the corporate CA is not passed on"
+case "${CODEX_HOME:-}" in
+    "$HOME/.codex") ok "CODEX_HOME=$CODEX_HOME" ;;
+    '') note "CODEX_HOME unset - codex picks its own default, which may not be the mounted ~/.codex" ;;
+    *)  note "CODEX_HOME=$CODEX_HOME is not the mounted ~/.codex - the sign-in will not survive a recreate" ;;
+esac
+if [ -s "$CODEX_ARGS" ]; then
+    _prov="$(sed -n 's/^-c model_provider="\(.*\)"$/\1/p' "$CODEX_ARGS" | head -n1)"
+    ok "$CODEX_ARGS rendered ($(grep -c '^-c ' "$CODEX_ARGS") overrides, provider: ${_prov:-none})"
+    [ -n "$_prov" ] || note "no model_provider in $CODEX_ARGS - no valid CODER_LLM slot was rendered for it; codex starts on its own default"
+    # A key rejected or absent shows up as a 401 in a session, far from its cause.
+    # The provider id is coder-<slot>; the key file is named for the slot.
+    for _id in $(sed -n 's/^-c model_providers\.coder-\([^.]*\)\.env_key=.*/\1/p' "$CODEX_ARGS"); do
+        [ -r "$KEYDIR/$_id.key" ] && ok "$_id: key file readable for codex" \
+            || bad "$_id: key file $KEYDIR/$_id.key is missing or unreadable - recreate the container (coder clean; coder start)"
+    done
+    # --rawfile, as the renderer reads it: $(cat) would drop the trailing newline and never match.
+    _coder=/etc/coder/llm/codex/instructions.md
+    [ -r "$_coder" ] || _coder=/dev/null
+    for _cat in "${CODER_CODEX_ARGS_DIR:-/run/coder/codex}"/models.*.json; do
+        [ -r "$_cat" ] || continue
+        _slot="${_cat##*/models.}" _slot="${_slot%.json}"
+        ok "catalog $_slot: $(jq -r --rawfile coder "$_coder" '.models[0] |
+            [(if .base_instructions == $coder then "coder instructions" else "Codex'"'"'s own instructions" end),
+             (if .supports_search_tool == false then "MCP tools up front" else "MCP tools behind tool_search" end),
+             (if (.input_modalities // []) | index("image") then "images" else "text only" end),
+             "context \(.context_window // "default")"] | join(", ")' "$_cat" 2>/dev/null)"
+    done
+    if grep -q '^-c mcp_servers\.workspace\.command=' "$CODEX_ARGS"; then
+        _ws="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+                  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+              | timeout 10 coder-workspace-mcp --root "${CODER_WORKDIR:-/work}" 2>/dev/null \
+              | jq -rs 'map(select(.id == 2))[0].result.tools | map(.name) | join(", ")' 2>/dev/null)"
+        [ -n "$_ws" ] && [ "$_ws" != null ] && ok "workspace MCP server answers: $_ws" \
+            || bad "coder-workspace-mcp did not answer tools/list - Codex has no read_document, render_pages, write_file or edit_file"
+        for _t in pdftotext pdftoppm pdfinfo; do
+            command -v "$_t" >/dev/null || bad "$_t missing - read_document and render_pages cannot read PDFs"
+        done
+    else
+        note "no workspace MCP server in $CODEX_ARGS - re-run coder-render-codex"
+    fi
+    unset _prov _id _coder _cat _slot _ws _t
+elif [ -e "$CODEX_ARGS" ]; then
+    note "$CODEX_ARGS is empty - codex starts with no overrides; re-run coder-render-codex"
+else
+    note "no $CODEX_ARGS - the entrypoint did not render it (--entrypoint bypasses it); codex starts with no overrides"
+fi
+
+hdr "powershell"
+if command -v pwsh >/dev/null 2>&1; then
+    for m in PSScriptAnalyzer Pester Microsoft.PowerApps.Administration.PowerShell; do
+        if pwsh -NoLogo -NoProfile -c "if (Get-Module -ListAvailable $m) { exit 0 } else { exit 1 }" 2>/dev/null; then
+            ok "module $m"
+        else
+            note "module $m not installed"
+        fi
+    done
+    # ~/.config is the coder-config volume, so a profile here survives a rebuild.
+    [ -d "$HOME/.config/powershell" ] && ok "profile dir $HOME/.config/powershell" \
+        || note "no $HOME/.config/powershell yet (created on first profile write)"
+else
+    bad "pwsh NOT FOUND"
+fi
+
+hdr "neovim"
+if command -v nvim >/dev/null 2>&1; then
+    ok "nvim $(nvim --version 2>/dev/null | head -n1)"
+    # The RESOLVER, not the file: whether nvim FOUND /etc/xdg/nvim/sysinit.vim
+    # is the contract, and a readable file says nothing about that. Same
+    # philosophy as the coder-posh-theme check at :469-481.
+    #
+    # This loads the user's own ~/.config/nvim too, which is intended: doctor
+    # diagnoses THIS session, and a user config that throws is a real finding.
+    # SYSINIT= prefixes the value so *1* cannot match a stray "1" inside an error's line number instead of the real g:coder_sysinit.
+    s=$(nvim --headless -i NONE -c 'lua io.write("SYSINIT="..tostring(vim.g.coder_sysinit))' -c 'qa!' 2>&1)
+    case "$s" in
+        *SYSINIT=1*) ok "sysinit.vim loaded (g:coder_sysinit=1)" ;;
+        *)           bad "sysinit.vim did NOT load - nvim said '${s:-<empty>}'" ;;
+    esac
+    # lazy's one writable path. If this is not writable the editor still opens,
+    # but it complains on every exit, so it is a note rather than a failure.
+    if [ -d /opt/nvim/state ] && [ -w /opt/nvim/state ]; then
+        ok "writable /opt/nvim/state (lazy.nvim state)"
+    else
+        note "/opt/nvim/state is not writable - lazy.nvim will error on exit (the entrypoint did not run?)"
+    fi
+    for n in vi vim; do
+        r=$(command -v "$n" 2>/dev/null)
+        [ -n "$r" ] && ok "$n -> $r" || bad "$n NOT FOUND - scripts that exec 'vi' will fail"
+    done
+else
+    bad "nvim NOT FOUND"
+fi
+
+hdr "agy (antigravity)"
+# One `if`: everything below needs the binary, so a second guard would only
+# produce a second verdict on the same fact.
+_agy="$(command -v agy 2>/dev/null)"
+if [ -n "$_agy" ]; then
+    ok "agy $(agy --version 2>/dev/null | head -n1) -> $_agy"
+
+    # The install DIRECTORY must NOT be writable by this user. /opt is image
+    # state, and an updater that can replace what is in it produces a container
+    # whose agent silently differs from the one the Dockerfile pinned - until a
+    # recreate, which silently puts it back.
+    #
+    # There is no off switch to check instead: MEASURED (docs/tool-antigravity.md,
+    # "The self-updater checks writability first" and the U3 entry) - every
+    # ANTIGRAVITY_*/AGY_*/GEMINI_*/GOOGLE_* string in the binary, all 25 `--help`
+    # flags, and seventeen candidate flag spellings against both the root
+    # flagset and `update`'s were tried and none is a lever. What IS measured is
+    # that the updater checks the install DIRECTORY for writability BEFORE
+    # comparing versions or contacting the release server, and skips itself
+    # quietly when it cannot write - one `W` line to its own log file, nothing on
+    # the terminal, exit status untouched. So root-owned /opt/antigravity is the
+    # containment, by the vendor's own design and not by accident, and this check
+    # only has to keep that true.
+    #
+    # THE DIRECTORY IS THE INODE THAT DECIDES, and testing the binary instead is
+    # a check that passes while the containment is gone. Replacing a file needs
+    # write permission on its PARENT, not on the file, and that is also the exact
+    # test the updater's own pre-check makes - the measured log line names the
+    # directory and reports `writable:` about it. So a later `chmod 0775
+    # /opt/antigravity`, or an `install -d -m 0777` added there for a sidecar,
+    # re-opens the update path with the binary still 0755 root:root, and a check
+    # that only asked `[ -w "$_real" ]` would print `ok` over it.
+    #
+    # The file is tested too, second, because a writable BINARY is a smaller
+    # problem of its own - the updater declines, but anything else in the session
+    # can truncate the pinned build in place. Order matters only for which one
+    # the message names; both are named so the reader knows where to look.
+    _real="$(readlink -f "$_agy" 2>/dev/null || echo "$_agy")"
+    _realdir="$(dirname "$_real")"
+    if [ -w "$_realdir" ]; then
+        note "$_realdir is writable by $(id -un) - that directory is what the updater checks, so agy can replace the image's pinned build there (even with $_real itself read-only), and a recreate will silently undo it"
+    elif [ -w "$_real" ]; then
+        note "$_real is writable by $(id -un) - the updater's own pre-check on $_realdir declines, but the pinned build can still be overwritten in place here"
+    else
+        ok "agy is pinned to the image (neither $_realdir nor $_real is writable here)"
+    fi
+    unset _real _realdir
+
+    if [ -r "$HOME/.gemini/antigravity-cli/settings.json" ]; then
+        ok "agy settings.json present"
+    else
+        note "no ~/.gemini/antigravity-cli/settings.json - the entrypoint installs the /opt/antigravity seed when it is absent, so it did not run here"
+    fi
+
+    # Which sign-in path this session can actually use. Both are legitimate;
+    # what is not legitimate is finding out at the first prompt, which with no
+    # credentials is a 60-second wait and then an error (see the versions block
+    # above).
+    if [ -n "${GEMINI_API_KEY:-}" ]; then
+        ok "GEMINI_API_KEY is set (the path that needs no terminal)"
+        [ -n "${GOOGLE_GEMINI_BASE_URL:-}" ] && ok "GOOGLE_GEMINI_BASE_URL=$GOOGLE_GEMINI_BASE_URL"
+    elif [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+        note "no GEMINI_API_KEY - agy falls back to its interactive sign-in, which caches through the keyring this session does have. UNVERIFIED in this image (docs/tool-antigravity.md U6): run \`agy\` once here and see"
+    else
+        # NOT "this is a docker exec". MEASURED in the tree, not assumed: the
+        # wrapper runs `docker exec ... bash -lc`, i.e. a LOGIN shell, so
+        # /etc/profile.d/10-coder.sh sources coder-keyring-init and `coder exec`
+        # has a bus like `coder ssh` does. The session types that genuinely have
+        # none are the two below.
+        note "no GEMINI_API_KEY and no D-Bus session bus - the keyring is unreachable here, so a sign-in would land in agy's file fallback"
+        printf '        %s\n' "coder ssh and coder exec both get a bus (both are login shells); \"ssh <host> '<command>'\" and a hand-rolled \"docker exec <container> agy\" do not"
+        printf '        %s\n' "sign in once over 'coder ssh', or set GEMINI_API_KEY in .env and recreate"
+    fi
+
+    # MEASURED (agy 1.2.7, docs/tool-antigravity.md U8): NODE_EXTRA_CA_CERTS does
+    # NOTHING for agy. It is a Go program, so its trust store is SSL_CERT_FILE /
+    # SSL_CERT_DIR - pointing BOTH of those away from the system store broke its
+    # TLS while either one alone did not, and NODE_EXTRA_CA_CERTS pointed at an
+    # empty file changed no behaviour at all. That is the whole of what was
+    # measured; nothing else was tried.
+    #
+    # It still REACHES agy, but not by the three environment layers - it is in
+    # none of /etc/environment, /etc/profile.d/10-coder.sh or the Dockerfile ENV
+    # as the image ships them. It travels the other route: $script:PassThroughVars
+    # in posh-codeWrapper.psm1 puts it on `docker run -e`, AcceptEnv in
+    # dep/docker/sshd_config lets an ssh session carry it, and CODER_SESSION_VARS
+    # hands it to coder-persist-env, which writes it into /etc/environment at
+    # BOOT when it has a value. That route exists for the TLS-terminating proxy
+    # this image is built for, so behind one the variable arrives and is
+    # silently ignored.
+    #
+    # Diagnostic only: nothing here sets SSL_CERT_*, and no pass-through variable
+    # is added for it - the CA belongs in the system store, the same shape as the
+    # GIT_SSL_CAINFO note in the entrypoint.
+    if [ -n "${NODE_EXTRA_CA_CERTS:-}" ] && [ -z "${SSL_CERT_FILE:-}" ] && [ -z "${SSL_CERT_DIR:-}" ]; then
+        note "NODE_EXTRA_CA_CERTS is set but SSL_CERT_FILE/SSL_CERT_DIR are not - agy ignores NODE_EXTRA_CA_CERTS, so its CA has to be in the system store"
+    fi
+else
+    ok "agy not in this image (CODER_AGENT_HARNESS below 3)"
+fi
+unset _agy
+
+hdr "prompt (oh-my-posh)"
+THEMES="${POSH_THEMES_PATH:-/opt/oh-my-posh/themes}"
+if command -v oh-my-posh >/dev/null 2>&1; then
+    ok "oh-my-posh $(oh-my-posh --version 2>/dev/null)"
+    n_th=$(ls "$THEMES"/*.omp.* 2>/dev/null | wc -l)
+    if [ "$n_th" -ge 100 ]; then ok "$n_th themes in $THEMES"
+    else note "only $n_th theme(s) in $THEMES - expected the full upstream set"; fi
+
+    # Test the RESOLVER, not whether some file happens to exist: coder-posh-theme
+    # is the contract the bash prompt and the pwsh prompt both go through, and it
+    # is the only place a bad CODER_POSH_THEME is caught.
+    if cfg=$(coder-posh-theme 2>/dev/null); then
+        ok "CODER_POSH_THEME=${CODER_POSH_THEME:-<unset>} -> $cfg"
+        if oh-my-posh init bash --config "$cfg" >/dev/null 2>&1; then
+            ok "bash prompt initialises"
+        else
+            bad "oh-my-posh init bash FAILED for $cfg"
+        fi
+    else
+        note "prompt disabled (CODER_POSH_THEME=${CODER_POSH_THEME:-<unset>})"
+    fi
+
+    # $PSHOME is image state, so this file is either shipped or it is not -
+    # unlike ~/.config/powershell, which is a volume and may legitimately be empty.
+    [ -r /opt/microsoft/powershell/7/profile.ps1 ] \
+        && ok "pwsh prompt profile present (\$PSHOME/profile.ps1)" \
+        || note "no \$PSHOME/profile.ps1 - pwsh will come up with the stock prompt"
+
+    # NOT a check on $PS1. coder-doctor is a non-interactive child process and
+    # never had a prompt of its own; the question "did the prompt load in the
+    # session that called me?" is answered by looking, not by this script.
+    printf '  themes: coder-posh-theme --list  |  switch: CODER_POSH_THEME=<name>, off to disable\n'
+else
+    bad "oh-my-posh NOT FOUND"
+fi
+
+hdr "fonts"
+FONTDIR=/usr/local/share/fonts/NerdFonts
+n_ft=$(find "$FONTDIR" -type f \( -name '*.ttf' -o -name '*.otf' \) 2>/dev/null | wc -l)
+if [ "$n_ft" -gt 0 ]; then ok "$n_ft font file(s) in $FONTDIR"
+else bad "no fonts in $FONTDIR - the prompt's glyphs have nothing to render from"; fi
+if command -v fc-match >/dev/null 2>&1; then
+    # The files existing proves nothing on its own: without fontconfig and a
+    # built cache they are a directory nobody can find, and the first sign of
+    # that is a Chromium render full of tofu boxes.
+    m=$(fc-match monospace 2>/dev/null)
+    case "$m" in
+        *Caskaydia*) ok "monospace -> $m" ;;
+        *)           bad "monospace -> ${m:-<none>} - expected the bundled Nerd Font" ;;
+    esac
+else
+    bad "fc-match NOT FOUND - fontconfig is missing, nothing can resolve these fonts"
+fi
+# Said as a warning rather than a pass, because it is the thing people get wrong:
+# no amount of container-side font configuration affects an SSH session.
+note "your TERMINAL draws the prompt, not this container - run 'coder-font export'"
+printf '        %s\n' "then install them on the host and select CaskaydiaCove Nerd Font Mono"
+
+hdr "vision (information only)"
+# Reported, never failed: the healthcheck deliberately ignores Vision, and the server is
+# stopped on purpose as often as it is broken.
+if command -v vision >/dev/null 2>&1; then
+    _sup=$(pgrep -o -u "$(id -u)" -f '^/bin/bash /usr/local/bin/coder-vision$' 2>/dev/null)
+    _srv=$(pgrep -o -u "$(id -u)" -f "^node ${VISION_HOME:-/opt/vision}/apps/server/dist/main\.js\$" 2>/dev/null)
+    if [ -n "$_sup" ]; then printf '  coder-vision: running (pid %s)\n' "$_sup"
+    else printf '  coder-vision: not running (the entrypoint starts it only for the default sshd command)\n'; fi
+    if [ -n "$_srv" ]; then
+        printf '  vision: running (pid %s, up %ss)\n' "$_srv" "$(ps -o etimes= -p "$_srv" 2>/dev/null | tr -d ' ')"
+    else
+        printf '  vision: not running (coder-vision starts it again after its backoff, at most 30s)\n'
+    fi
+    printf '  /healthz on port %s: %s\n' "${VISION_PORT:-9999}" \
+        "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${VISION_PORT:-9999}/healthz" 2>/dev/null)"
+    unset _sup _srv
+else
+    printf '  vision is not installed in this image\n'
+fi
+
+hdr "known limitations (not errors)"
+cat <<'EOF'
+  These pac commands are Windows-only and do NOT exist on Linux:
+      pac data          pac package deploy          pac package show
+  pa auth login has no device-code flow: it always opens a browser.
+  Headless pa is service-principal only (PA_CLI_USE_SP_AUTH + PA_CLI_SP_*),
+  and covers only `pa app push --non-interactive` on an app already published
+  AND already shared with the SPN's Enterprise Application object ID.
+
+  PowerShell: several Power Platform modules are Windows-only or only partly
+  work on PowerShell 7 for Linux - Microsoft.Xrm.Data.PowerShell in particular.
+  Test the specific cmdlet you need before relying on it here.
+
+  This gateway drops system messages and conversation history and ignores the
+  tools field; coder-genai-compat, the loopback shim the genai slot's apiBase
+  points at, works around all of that. If the agent starts forgetting context
+  or refusing to edit files, run dep/scripts/probe-gateway.sh before
+  suspecting the shim; for Codex, replay a traced request with
+  dep/scripts/probe-codex-gateway.mjs. The gateway also strips images from
+  every request, so on genai Codex is text only: PDFs and Office files reach
+  it as text through read_document.
+EOF
+
+printf '\n'
+if [ "$fail" -gt 0 ]; then printf '\033[31m%d failure(s)\033[0m, %d warning(s)\n\n' "$fail" "$warn"; exit 1; fi
+printf '\033[32mall checks passed\033[0m (%d warning(s))\n\n' "$warn"

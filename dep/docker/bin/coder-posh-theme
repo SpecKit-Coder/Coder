@@ -1,0 +1,87 @@
+#!/bin/bash
+# coder-posh-theme - resolve CODER_POSH_THEME to an oh-my-posh config path.
+#
+# One resolver, three callers: the bash prompt in /etc/profile.d/10-coder.sh,
+# the PowerShell prompt in $PSHOME/profile.ps1, and coder-doctor. Three copies
+# of this lookup is how you end up with a theme name that works in bash and
+# silently does nothing in pwsh.
+#
+# CONTRACT: exactly one path on stdout and exit 0, or nothing on stdout and
+# exit 1 when the prompt should stay off. Diagnostics go to stderr and NEVER to
+# stdout - the bash caller evals what it gets back.
+
+set -u
+
+THEMES="${POSH_THEMES_PATH:-/opt/oh-my-posh/themes}"
+# powerline: path, git, python and root segments, and it needs a Nerd Font.
+# That is a supportable default only because the image now ships one and
+# `coder-font export` puts it on the host in one step - the font that draws your
+# prompt belongs to the CLIENT terminal, and no setting in this image can reach
+# it. Note that powerline's own config holds no non-ASCII at all; that does
+# NOT make it glyph-free, for exactly the reason spelled out below.
+#
+# If the glyphs come out as tofu boxes, the host terminal has not been pointed
+# at CaskaydiaCove Nerd Font Mono yet. MEASURED escape hatch: of the 125 themes
+# upstream ships, exactly 8 render with no Nerd Font glyphs at all -
+#   half-life  huvix  material  neko  onehalf.minimal  probua.minimal
+#   robbyrussell  zash
+# and half-life is the one of those that still shows user, full path and git
+# state. Checking a theme's own config is NOT enough to tell, by the way:
+# jandedobbeleer-accessible carries no glyphs of its own and still renders two,
+# because oh-my-posh's built-in git segment defaults supply them. Only the
+# rendered output tells you the truth.
+DEFAULT=powerline
+
+if [ "${1:-}" = "--list" ]; then
+    # Printed as bare names because that is what CODER_POSH_THEME takes.
+    ls "$THEMES" 2>/dev/null | sed 's/\.omp\.\(json\|yaml\|toml\)$//' | sort -u
+    exit 0
+fi
+
+# EMPTY means unset, not off. docker-compose passes through
+# "${CODER_POSH_THEME:-}", so an empty value is what every user who never set
+# the variable sends - treating that as "off" would ship a container with no
+# prompt to almost everybody.
+theme="${CODER_POSH_THEME:-$DEFAULT}"
+
+# A supported off switch, not a hack. Over SSH the client's font is not ours to
+# choose, and a prompt rendered in the wrong font is worse than no prompt -
+# there has to be a way out that does not involve editing the image.
+case "$theme" in
+    off|none|disabled|no|false|0) exit 1 ;;
+esac
+
+resolve() {
+    # Anything with a slash is an explicit path and is NOT looked up in the
+    # theme directory. Falling back to a name lookup there would turn a typo in
+    # a mounted config path into a silently different prompt.
+    case "$1" in
+        */*)
+            if [ -r "$1" ]; then printf '%s\n' "$1"; return 0; fi
+            return 1 ;;
+    esac
+    # `ls $POSH_THEMES_PATH` hands you the suffixed filename, so accept that
+    # form too rather than making people strip it.
+    case "$1" in
+        *.omp.json|*.omp.yaml|*.omp.toml)
+            if [ -r "$THEMES/$1" ]; then printf '%s\n' "$THEMES/$1"; return 0; fi
+            return 1 ;;
+    esac
+    # Upstream ships json today and yaml for two themes; toml is documented and
+    # costs one more stat.
+    for ext in json yaml toml; do
+        if [ -r "$THEMES/$1.omp.$ext" ]; then printf '%s\n' "$THEMES/$1.omp.$ext"; return 0; fi
+    done
+    return 1
+}
+
+resolve "$theme" && exit 0
+
+# Falling back rather than failing: a typo in CODER_POSH_THEME should cost you
+# the theme you wanted, not the prompt.
+printf 'coder: no oh-my-posh theme '\''%s'\'' (CODER_POSH_THEME) - using %s\n' "$theme" "$DEFAULT" >&2
+printf 'coder: list the available names with `coder-posh-theme --list`\n' >&2
+resolve "$DEFAULT" && exit 0
+
+printf 'coder: the default theme is missing too - prompt disabled\n' >&2
+exit 1

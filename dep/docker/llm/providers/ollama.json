@@ -1,0 +1,8 @@
+{
+  "_comment": "Template for a CODER_LLM_NAMES entry named ollama, e.g. http://host.docker.internal:11434/v1. From inside this container the host is host.docker.internal, not localhost, and on Linux Ollama must listen on 0.0.0.0. Pulled models are discovered from /v1/models; pick one that supports tool calling (qwen2.5-coder, llama3.1) or the agent cannot edit files. Set contextLength to what the model is loaded with.",
+  "requiresKey": false,
+  "codex": { "instructions": "coder" },
+  "models": {
+    "qwen2.5-coder:14b": { "contextLength": 32768, "maxTokens": 8192 }
+  }
+}
