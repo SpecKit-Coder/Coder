@@ -1,0 +1,43 @@
+# Check the host side of Coder: the installers and the `coder` command on each platform.
+#
+# Coder holds no image: Coder-Build builds and publishes it. These checks need no Docker and no image;
+# each runs the platform's installer against a scratch HOME and calls the driver's functions with stubs.
+name: Host checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: host-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh fish >/dev/null
+      - run: bash dep/scripts/check-linux-host.sh
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - run: bash dep/scripts/check-macos-host.sh
+
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+      - name: test.ps1
+        shell: pwsh
+        run: ./dep/scripts/test.ps1

@@ -17,7 +17,7 @@
     # quietly if it is missing, which is the right behaviour here.
 
     FormatsToProcess  = @('posh-codeWrapper.format.ps1xml')
-    FunctionsToExport = @('Invoke-Coder','Get-CoderKey','Get-CoderContainer','Stop-Coder','Remove-Coder')
+    FunctionsToExport = @('Invoke-Coder','Invoke-CoderPull','Get-CoderKey','Get-CoderContainer','Stop-Coder','Remove-Coder')
     AliasesToExport   = @('coder','killcoder','nukecoder')
     CmdletsToExport   = @()
     VariablesToExport = @()

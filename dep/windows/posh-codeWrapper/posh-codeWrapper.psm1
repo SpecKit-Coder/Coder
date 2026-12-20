@@ -8,7 +8,14 @@ $script:StateFile = Join-Path $script:StateDir 'state.json'
 $script:KnownHosts= Join-Path $script:StateDir 'known_hosts'
 $script:KeyPath   = Join-Path (Join-Path $script:HomeDir '.ssh') 'id_coder'
 $script:AgentHome = Join-Path $script:HomeDir '.coder'
-$script:Image     = 'coder:latest'
+# The image every container runs is <CODER_IMAGE>:<CODER_IMAGE_TAG>, read from
+# the .env like every other setting (Resolve-CoderImage). These are the values
+# when neither is set: what Coder-Build publishes for this repository.
+$script:DefaultImage    = 'ghcr.io/speckit-coder/coder'
+$script:DefaultImageTag = 'latest'
+# Local tags from the days the image was built on this machine. nukecoder
+# removes them alongside the published repository.
+$script:LegacyImageRepo = 'coder'
 $script:PortBase  = 22000
 $script:PortSpan  = 2000
 # Disjoint from the SSH range, and offset by the same key hash.
@@ -87,7 +94,7 @@ function Save-CoderState {
 # it has to do the same reading - otherwise the two entry points disagree about
 # configuration, and a .env edit reaches one of them and silently not the other.
 #
-# Resolve-CoderBuildRoot is defined further down. PowerShell binds function
+# Resolve-CoderRoot is defined further down. PowerShell binds function
 # calls at invocation, so the forward reference is fine; the section sits here
 # because configuration is read before anything else uses it.
 
@@ -110,14 +117,14 @@ $script:PassThroughVars = @(
     # Copilot-specific name cannot collide and has the highest precedence.
     # _TOKEN also puts it under SecretVarPattern. COPILOT_MODEL is the
     # counterpart of CODER_LLM_MODEL and is not a secret.
-    # See docs/tool-copilot.md.
+    # See docs/tool-copilot.md in Coder-Build.
     'COPILOT_GITHUB_TOKEN','COPILOT_MODEL',
     # Antigravity's headless/API-key path: GEMINI_API_KEY is what lets `agy`
     # run without an interactive sign-in, and GOOGLE_GEMINI_BASE_URL points it
     # at a gateway instead of the public endpoint - a base URL, like the
     # CODER_LLM_URLS entries above. _KEY puts the first under SecretVarPattern, so the
     # staleness diff in `coder start` reports it as a name only.
-    # See docs/tool-antigravity.md.
+    # See docs/tool-antigravity.md in Coder-Build.
     'GEMINI_API_KEY','GOOGLE_GEMINI_BASE_URL',
     # Vision's demo switch: `unrecognized` opens the Initiate page on the seeded sources.
     'VISION_DEMO_WORKSPACE'
@@ -220,19 +227,19 @@ function Get-CoderDotEnvPath {
     .SYNOPSIS
         Names the .env file a new container's settings come from.
     .DESCRIPTION
-        Follows the build root, found through Resolve-CoderBuildRoot so that
+        Follows the coder root, found through Resolve-CoderRoot so that
         $env:CODER_REPO and a checkout you happen to be standing in both keep
         working:
 
-          - a CHECKOUT keeps its .env beside its Dockerfile. That is the file
-            docker-compose reads and dep/scripts/bootstrap.ps1 writes.
-          - an INSTALLED copy has no .env of its own. install.ps1 replaces the
+          - a CHECKOUT keeps its .env beside its docker-compose.yml. That is the
+            file docker-compose reads and dep/scripts/bootstrap.ps1 writes.
+          - an INSTALLED copy has no .env of its own. install-windows.ps1 replaces the
             module folder wholesale on every run, and Documents is where OneDrive
             redirects PowerShell's CurrentUser module path, so a file holding API
             keys does not belong there. The installed copy's .env is therefore
-            the per-user one beside state.json, and install.ps1 seeds it once and
-            never overwrites it.
-          - no build root at all (a module copied somewhere on its own) falls
+            the per-user one beside state.json, and install-windows.ps1 seeds it
+            once and never overwrites it.
+          - no coder root at all (a module copied somewhere on its own) falls
             back to that same per-user file.
 
         Explicitly NOT the project folder's .env. `coder` runs in any folder on
@@ -243,7 +250,7 @@ function Get-CoderDotEnvPath {
     param([string]$Root)
 
     if (-not $Root) {
-        try { $Root = Resolve-CoderBuildRoot } catch { $Root = $null }
+        try { $Root = Resolve-CoderRoot } catch { $Root = $null }
     }
     if (-not $Root -or (Test-CoderInstalledRoot $Root)) {
         return (Join-Path $script:StateDir '.env')
@@ -284,7 +291,7 @@ function Get-CoderContainerEnv {
 
         MEASURED, and the reason it is this way round: a host session still
         holding CODER_POSH_THEME=powerline silently beat a .env that said
-        `powerline`, across an image rebuild AND a freshly created container,
+        `powerline`, across a new image AND a freshly created container,
         and nothing anywhere reported it. Show-CoderEnvDrift could not - it
         compares an existing container against THIS function's output, so the
         override was already the "wanted" value and there was no drift to
@@ -335,7 +342,7 @@ function Get-CoderAgentHarness {
         The CODER_AGENT_HARNESS level: the .env, then the session, then 1.
     .DESCRIPTION
         The same precedence as Get-CoderContainerEnv. Anything but 1-4 throws,
-        before a build or a container is started with it.
+        before a container is started with it.
     #>
     param($DotEnv)
 
@@ -366,6 +373,49 @@ function Get-CoderHealthTimeout {
     if (-not $v) { return 300 }
     if ("$v" -notmatch '^\d+$') { throw "CODER_HEALTH_TIMEOUT must be whole seconds, 0 to skip the wait (got '$v')" }
     [int]"$v"
+}
+
+function Get-CoderSetting {
+    # One setting with the module's precedence: a non-empty .env value, then
+    # the session environment, then nothing.
+    param($DotEnv, [string]$Name)
+    $v = if ($null -ne $DotEnv -and $DotEnv.Contains($Name)) { $DotEnv[$Name] } else { $null }
+    if (-not $v) { $v = [Environment]::GetEnvironmentVariable($Name) }
+    if ($v) { "$v".Trim() } else { $null }
+}
+
+function Resolve-CoderImage {
+    <#
+    .SYNOPSIS
+        The image reference containers are created from: <CODER_IMAGE>:<CODER_IMAGE_TAG>.
+    .DESCRIPTION
+        Both read with the precedence every setting here has - the .env, then
+        the session, then $script:DefaultImage and $script:DefaultImageTag.
+        -Tag replaces CODER_IMAGE_TAG for one call (`coder pull -Tag 1.4.0`).
+        The image is published by Coder-Build; nothing here builds it.
+    #>
+    param($DotEnv, [string]$Tag)
+
+    if ($null -eq $DotEnv) { $DotEnv = Get-CoderDotEnv }
+    $repo = Get-CoderSetting -DotEnv $DotEnv -Name 'CODER_IMAGE'
+    if (-not $repo) { $repo = $script:DefaultImage }
+    if (($repo -split '/')[-1] -match '[:@]') {
+        throw "CODER_IMAGE names the repository only (got '$repo'); put the tag in CODER_IMAGE_TAG"
+    }
+    if (-not $Tag) { $Tag = Get-CoderSetting -DotEnv $DotEnv -Name 'CODER_IMAGE_TAG' }
+    if (-not $Tag) { $Tag = $script:DefaultImageTag }
+    if ($Tag -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$') { throw "CODER_IMAGE_TAG '$Tag' is not a valid image tag" }
+    "${repo}:$Tag"
+}
+
+function Get-CoderImageRepository {
+    # The repository half of a reference. The last ':' is a tag separator only
+    # when it comes after the last '/', so a registry port (host:5000/coder)
+    # stays part of the repository.
+    param([string]$Reference)
+    $colon = $Reference.LastIndexOf(':')
+    if ($colon -gt $Reference.LastIndexOf('/')) { return $Reference.Substring(0, $colon) }
+    $Reference
 }
 
 function Get-CoderAgentMount {
@@ -547,7 +597,7 @@ function Show-CoderEnvDrift {
     .DESCRIPTION
         A container's environment is fixed at creation. `docker start` and
         `docker restart` both re-run the entrypoint with the ORIGINAL values, and
-        so does rebuilding the image, so editing .env changes nothing until the
+        so does pulling a newer image, so editing .env changes nothing until the
         container is recreated. That is a genuinely confusing failure: every
         obvious move looks like it should have worked, and none of them say why.
 
@@ -555,11 +605,12 @@ function Show-CoderEnvDrift {
         session in flight down with it - not a trade to make on someone's behalf
         as a side effect of `coder start`.
     #>
-    param([string]$Name, $DotEnv)
+    param([string]$Name, $DotEnv, [string]$Image)
 
+    if (-not $Image) { $Image = Resolve-CoderImage -DotEnv $DotEnv }
     $cEnv = docker inspect --format '{{json .Config.Env}}' $Name 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $cEnv) { return }
-    $iEnv = docker image inspect --format '{{json .Config.Env}}' $script:Image 2>$null
+    $iEnv = docker image inspect --format '{{json .Config.Env}}' $Image 2>$null
     if ($LASTEXITCODE -ne 0) { $iEnv = $null }
 
     try {
@@ -784,33 +835,143 @@ function Get-CoderStatus {
     "$s".Trim()
 }
 
+function Get-CoderImageLabel {
+    # The image's labels as an object, or $null when the image is not here.
+    # JSON because an embedded double quote in a --format template does not
+    # survive Windows PowerShell's native argument passing.
+    param([string]$Image)
+    $json = docker image inspect --format '{{json .Config.Labels}}' $Image 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $json) { return $null }
+    try { "$json" | ConvertFrom-Json } catch { $null }
+}
+
+function Get-CoderLabelValue {
+    param($Labels, [string]$Name)
+    if (-not $Labels) { return $null }
+    $p = $Labels.PSObject.Properties[$Name]
+    if ($p -and $p.Value) { "$($p.Value)" } else { $null }
+}
+
 function Test-CoderImageHarness {
     <#
     .SYNOPSIS
-        Warns when the image was built for a different CODER_AGENT_HARNESS.
+        Warns when the image carries fewer agents than CODER_AGENT_HARNESS asks for.
     .DESCRIPTION
         Called only before a container is created. A warning, not a stop: the
         container still starts, with the mounts the .env asks for and the CLIs
-        the image has. The labels come back as JSON because an embedded double
-        quote in a --format template does not survive Windows PowerShell's
-        native argument passing.
+        the image has. Only a LOWER coder.harness label is worth saying anything
+        about - the published image carries every agent, and a level above the
+        .env's simply has CLIs nobody mounts state for. An unlabelled image
+        predates the label and shipped every agent, so it passes too.
     #>
-    param($DotEnv)
+    param($DotEnv, [string]$Image)
 
-    $want = Get-CoderAgentHarness -DotEnv $DotEnv
-    $json = docker image inspect --format '{{json .Config.Labels}}' $script:Image 2>$null
-    if ($LASTEXITCODE -ne 0) { return }
-    $labels = "$json" | ConvertFrom-Json
-    $label  = if ($labels) { $labels.PSObject.Properties['coder.harness'] } else { $null }
-    $have   = if ($label -and $label.Value) { "$($label.Value)" } else { '(unlabelled - built before CODER_AGENT_HARNESS)' }
-    if ($have -ne "$want") {
-        Write-Warning "$($script:Image) has agent harness $have, and CODER_AGENT_HARNESS is $want"
-        Write-Host '  Rebuild, then recreate: coder rebuild; coder clean; coder start' -ForegroundColor DarkGray
+    if (-not $Image) { $Image = Resolve-CoderImage -DotEnv $DotEnv }
+    $want   = Get-CoderAgentHarness -DotEnv $DotEnv
+    $labels = Get-CoderImageLabel -Image $Image
+    $have   = Get-CoderLabelValue -Labels $labels -Name 'coder.harness'
+    if ("$have" -notmatch '^\d+$') { return }
+    if ([int]$have -lt $want) {
+        Write-Warning "$Image has agent harness $have, and CODER_AGENT_HARNESS is $want"
+        Write-Host '  Pull a newer image (coder pull, or another CODER_IMAGE_TAG), then recreate: coder clean; coder start' -ForegroundColor DarkGray
     }
 }
 
+function Get-CoderImageRegistry {
+    # The registry a reference lives on, for the `docker login` hint: the first
+    # path segment when it looks like a host (a dot, a port or localhost),
+    # otherwise Docker Hub.
+    param([string]$Reference)
+    $repo = Get-CoderImageRepository -Reference $Reference
+    if ($repo -notlike '*/*') { return 'docker.io' }
+    $first = ($repo -split '/')[0]
+    if ($first -match '[.:]' -or $first -eq 'localhost') { return $first }
+    'docker.io'
+}
+
+function Get-CoderPullFailure {
+    param([string]$Image)
+    @"
+Could not pull $Image.
+If the package is private, sign in first and try again:
+    docker login $(Get-CoderImageRegistry -Reference $Image)
+CODER_IMAGE and CODER_IMAGE_TAG in $(Get-CoderDotEnvPath) choose the image.
+"@
+}
+
+function Invoke-CoderDockerPull {
+    # `docker pull`, its progress on the console rather than the pipeline.
+    param([string]$Image)
+    Write-Host "Pulling $Image ..." -ForegroundColor Cyan
+    docker pull $Image | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw (Get-CoderPullFailure -Image $Image) }
+}
+
+function Assert-CoderImage {
+    <#
+    .SYNOPSIS
+        Makes sure the image is on this machine, pulling it when it is not.
+    .DESCRIPTION
+        Called before a container is created. An image already here is used as
+        it is - `coder pull` is how a newer one arrives - so starting a
+        container never waits on the registry it does not need.
+    #>
+    param([string]$Image)
+    $null = docker image inspect --format '{{.Id}}' $Image 2>$null
+    if ($LASTEXITCODE -eq 0) { return }
+    Invoke-CoderDockerPull -Image $Image
+}
+
+function Show-CoderImageInfo {
+    # What a pull fetched: the registry digest, and the versions the image's
+    # labels carry when it has them.
+    param([string]$Image)
+    $digests = docker image inspect --format '{{json .RepoDigests}}' $Image 2>$null
+    $digest  = $null
+    if ($LASTEXITCODE -eq 0 -and $digests) {
+        try {
+            $repo   = Get-CoderImageRepository -Reference $Image
+            $all    = @("$digests" | ConvertFrom-Json)
+            $digest = @($all | Where-Object { "$_" -like "$repo@*" }) + @($all) | Select-Object -First 1
+        } catch { $digest = $null }
+    }
+    $labels = Get-CoderImageLabel -Image $Image
+    Write-Host "  image:   $Image" -ForegroundColor Green
+    if ($digest) { Write-Host "  digest:  $(("$digest" -split '@', 2)[-1])" -ForegroundColor DarkGray }
+    $version = Get-CoderLabelValue -Labels $labels -Name 'org.opencontainers.image.version'
+    if ($version) { Write-Host "  version: $version" -ForegroundColor DarkGray }
+    $cdh = Get-CoderLabelValue -Labels $labels -Name 'coder.cdh.version'
+    if ($cdh) { Write-Host "  cdh:     $cdh" -ForegroundColor DarkGray }
+}
+
+function Invoke-CoderPull {
+    <#
+    .SYNOPSIS
+        Pulls the published coder image. `coder pull` and `coder rebuild` call it.
+    .DESCRIPTION
+        Images are built and published by the Coder-Build repository; this
+        module only fetches them. The reference is <CODER_IMAGE>:<CODER_IMAGE_TAG>
+        from the .env (Resolve-CoderImage), or <CODER_IMAGE>:<Tag> with -Tag.
+        Existing containers keep the image they were created from; recreate
+        one to move it onto the new image: coder clean; coder start.
+    .PARAMETER Tag
+        Pull this tag instead of CODER_IMAGE_TAG - latest, a release version
+        such as 1.4.0, or cdh-<version>.
+    .EXAMPLE
+        Invoke-CoderPull -Tag 1.4.0
+    #>
+    [CmdletBinding()]
+    param([string]$Tag)
+
+    Assert-CoderDocker
+    $image = Resolve-CoderImage -DotEnv (Get-CoderDotEnv) -Tag $Tag
+    Invoke-CoderDockerPull -Image $image
+    Show-CoderImageInfo -Image $image
+}
+
 function New-CoderContainer {
-    param($Key, [int]$Port, [int]$VisionPort, [int]$HarnessPort, [string]$PublicKey, $DotEnv, [switch]$IsolateNodeModules)
+    param($Key, [int]$Port, [int]$VisionPort, [int]$HarnessPort, [string]$PublicKey, $DotEnv, [switch]$IsolateNodeModules, [string]$Image)
+    if (-not $Image) { $Image = Resolve-CoderImage -DotEnv $DotEnv }
     $shots = Join-Path $script:HomeDir 'coder-screenshots'
     if (-not (Test-Path $shots)) { New-Item -ItemType Directory -Force $shots | Out-Null }
 
@@ -860,7 +1021,7 @@ function New-CoderContainer {
         $a += @('--env', "$($e.Key)=$($e.Value)")
     }
     if ($IsolateNodeModules) { $a += @('--volume', "$($Key.Name)-nodemodules:$($Key.Mount)/node_modules") }
-    $a += $script:Image
+    $a += $Image
 
     docker @a | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "docker run failed ($LASTEXITCODE)" }
@@ -948,79 +1109,73 @@ function Start-CoderAuthWatch {
     }
 }
 
-# --------------------------------------------------------------- building --
-# What -Strict looks for beside the Dockerfile. It has to be true of BOTH build
-# contexts - a checkout, where the module lives in dep/windows/posh-codeWrapper/,
-# and an installed copy, where the module folder is the context and the manifest
-# sits at its root - so it is a file the Dockerfile itself cannot build without
-# rather than the manifest, which is in a different place in each.
-$script:BuildRootMarker = 'dep/docker/entrypoint.sh'
+# ------------------------------------------------------------------- root --
+# The coder root is the folder holding docker-compose.yml: a checkout, or an
+# installed copy, where install-windows.ps1 puts the compose file beside the
+# module. Its one job is locating the .env a container's settings come from
+# (Get-CoderDotEnvPath) - images are pulled, never built here. -Strict also
+# wants this marker beside the compose file, which is what tells a Coder root
+# apart from the average project folder that ships a docker-compose.yml of its
+# own. Every installer ships it.
+$script:RootMarker = '.coder-root'
 
-# Written by install.ps1 at the root of an installed copy, and the only thing
-# that tells one apart from a checkout. An explicit file rather than a layout
-# guess, because "manifest beside the Dockerfile" is also what a checkout from
-# before the dep/ move looks like.
+# Written by install-windows.ps1 at the root of an installed copy, and the only
+# thing that tells one apart from a checkout. An explicit file rather than a
+# layout guess, because both layouts hold the same compose file and marker.
 $script:InstallMarker = '.coder-install.json'
 
-function Test-CoderBuildRoot {
-    # A folder is a build root when it holds the Dockerfile. -Strict also wants
-    # $script:BuildRootMarker beside it, which is what tells THIS repository
-    # apart from the average project folder that happens to ship a Dockerfile
-    # of its own - and building the wrong context is a slow, baffling failure.
+function Test-CoderRoot {
+    # A folder is a coder root when it holds docker-compose.yml. -Strict also
+    # wants $script:RootMarker beside it.
     param([string]$Path, [switch]$Strict)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
-    if (-not (Test-Path -LiteralPath (Join-Path $Path 'Dockerfile'))) { return $false }
-    if ($Strict -and -not (Test-Path -LiteralPath (Join-Path $Path $script:BuildRootMarker))) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $Path 'docker-compose.yml'))) { return $false }
+    if ($Strict -and -not (Test-Path -LiteralPath (Join-Path $Path $script:RootMarker))) { return $false }
     return $true
 }
 
 function Test-CoderInstalledRoot {
-    # True for a build root that install.ps1 produced, false for a checkout.
+    # True for a coder root that install-windows.ps1 produced, false for a checkout.
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
     Test-Path -LiteralPath (Join-Path $Path $script:InstallMarker)
 }
 
-function Resolve-CoderBuildRoot {
+function Resolve-CoderRoot {
     <#
     .SYNOPSIS
-        Finds the repository to build from, wherever the caller happens to be.
+        Finds the Coder checkout or installed copy whose .env applies.
     .DESCRIPTION
-        `coder rebuild` is reachable from any prompt on the machine, so unlike
-        ./dep/scripts/build.ps1 it cannot assume the build context is the
-        current directory. Candidates, in order:
+        `coder` is reachable from any prompt on the machine, so it cannot
+        assume the coder root is the current directory. Candidates, in order:
 
-          1. $env:CODER_REPO - an explicit override wins outright.
+          1. $env:CODER_REPO - an explicit override wins outright. It must
+             point at a folder holding docker-compose.yml.
           2. The current directory and its ancestors, matched strictly. If you
              are standing in a checkout, that checkout is the one you meant,
              even when the module was imported from a different one.
-          3. The module's own build context, matched strictly - the answer for
-             every caller who is somewhere else entirely, which is the common
-             case. Two layouts, tried in this order:
-               $PSScriptRoot        an installed copy: install.ps1 makes the
-                                    module folder the build context
+          3. The module's own root, matched strictly - the answer for every
+             caller who is somewhere else entirely, which is the common case.
+             Two layouts, tried in this order:
+               $PSScriptRoot           an installed copy: install-windows.ps1
+                                       puts the compose file beside the module
                $PSScriptRoot/../../..  a checkout: the module is imported from
-                                    dep/windows/posh-codeWrapper/
+                                       dep/windows/posh-codeWrapper/
 
         Returns a filesystem path, or throws with the list of places tried.
     #>
-    param([string]$Hint)
-
-    if ($Hint) {
-        if (-not (Test-CoderBuildRoot $Hint)) { throw "No Dockerfile in '$Hint'." }
-        return (Resolve-Path -LiteralPath $Hint).ProviderPath
-    }
+    param()
 
     if ($env:CODER_REPO) {
-        if (-not (Test-CoderBuildRoot $env:CODER_REPO)) {
-            throw "CODER_REPO points at '$($env:CODER_REPO)', which holds no Dockerfile."
+        if (-not (Test-CoderRoot $env:CODER_REPO)) {
+            throw "CODER_REPO points at '$($env:CODER_REPO)', which is not a Coder root (no docker-compose.yml)."
         }
         return (Resolve-Path -LiteralPath $env:CODER_REPO).ProviderPath
     }
 
     $dir = $PWD.ProviderPath
     while ($dir) {
-        if (Test-CoderBuildRoot $dir -Strict) { return $dir }
+        if (Test-CoderRoot $dir -Strict) { return $dir }
         $parent = Split-Path $dir -Parent
         if (-not $parent -or $parent -eq $dir) { break }   # hit the drive root
         $dir = $parent
@@ -1028,88 +1183,19 @@ function Resolve-CoderBuildRoot {
 
     $own = @($PSScriptRoot, (Join-Path $PSScriptRoot '../../..'))
     foreach ($c in $own) {
-        if (Test-CoderBuildRoot $c -Strict) { return (Resolve-Path -LiteralPath $c).ProviderPath }
+        if (Test-CoderRoot $c -Strict) { return (Resolve-Path -LiteralPath $c).ProviderPath }
     }
 
     throw @"
-Cannot find the posh-codeWrapper repository to build from.
+Cannot find a Coder root (a folder holding docker-compose.yml and $($script:RootMarker)).
 
-Tried $($PWD.ProviderPath) and its parents, then the module's own build context
+Tried $($PWD.ProviderPath) and its parents, then the module's own folder
 ($($own -join ', ')). Reinstall the module from a checkout, run this from
 inside one, or point it at one:
 
-    C:\src\posh-codewrapper\install.ps1                # reinstalls module + build context
-    `$env:CODER_REPO = 'C:\src\posh-codewrapper'       # sticks for the session
-    C:\src\posh-codewrapper\dep\scripts\build.ps1      # builds that checkout directly
+    C:\src\Coder\install-windows.ps1         # reinstalls the module and its root files
+    `$env:CODER_REPO = 'C:\src\Coder'        # sticks for the session
 "@
-}
-
-function Invoke-CoderBuild {
-    <#
-    .SYNOPSIS
-        Builds the image, delegating to dep/scripts/build.ps1 when it is there.
-    .DESCRIPTION
-        The script is the real implementation - it tags twice, times the build
-        and smoke-tests coder-doctor. This wrapper exists to find the repository
-        first and to forward the same switches through. install.ps1 ships the
-        script with an installed copy for that reason. The plain `docker build`
-        arm is the degraded path for a build context without dep/scripts/.
-    #>
-    [CmdletBinding()]
-    param(
-        [string]$Root,
-        [string]$Tag = $script:Image,
-        [switch]$NoBrowser,
-        [switch]$Pull,
-        [switch]$NoCache,
-        [string]$PacVersion,
-        [string]$CodexVersion,
-        [string]$PwshVersion,
-        [ValidateSet('1','2','3','4')][string]$AgentHarness,
-        [switch]$SkipSmokeTest
-    )
-
-    Assert-CoderDocker
-    $ctx   = Resolve-CoderBuildRoot -Hint $Root
-    $build = Join-Path $ctx 'dep/scripts/build.ps1'
-    if (-not $AgentHarness) { $AgentHarness = "$(Get-CoderAgentHarness -DotEnv (Get-CoderDotEnv -Root $ctx))" }
-
-    if (Test-Path -LiteralPath $build) {
-        Write-Host "Building $Tag from $ctx (dep/scripts/build.ps1) ..." -ForegroundColor Cyan
-        $splat = @{ Tag = $Tag; AgentHarness = $AgentHarness }
-        foreach ($n in @('NoBrowser','Pull','NoCache','SkipSmokeTest')) {
-            if ($PSBoundParameters.ContainsKey($n) -and $PSBoundParameters[$n]) { $splat[$n] = $true }
-        }
-        foreach ($n in @('PacVersion','CodexVersion','PwshVersion')) {
-            if ($PSBoundParameters.ContainsKey($n) -and $PSBoundParameters[$n]) { $splat[$n] = $PSBoundParameters[$n] }
-        }
-        & $build @splat
-        if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-        return
-    }
-
-    Write-Host "Building $Tag from $ctx (docker build; no dep/scripts/build.ps1 here) ..." -ForegroundColor Cyan
-    $env:DOCKER_BUILDKIT = '1'
-    $a = @('build','--progress=plain','--target','final',
-           '--tag',$Tag,'--tag',"coder:$(Get-Date -Format 'yyyyMMdd')",
-           '--build-arg',"CODER_AGENT_HARNESS=$AgentHarness")
-    if ($NoBrowser)       { $a += @('--build-arg','WITH_BROWSER=0') }
-    if ($PacVersion)      { $a += @('--build-arg',"PAC_VERSION=$PacVersion") }
-    if ($CodexVersion)    { $a += @('--build-arg',"CODEX_VERSION=$CodexVersion") }
-    if ($PwshVersion)     { $a += @('--build-arg',"PWSH_VERSION=$PwshVersion") }
-    if ($Pull)            { $a += '--pull' }
-    if ($NoCache)         { $a += '--no-cache' }
-    $a += $ctx
-
-    docker @a
-    if ($LASTEXITCODE -ne 0) { throw "docker build failed ($LASTEXITCODE)" }
-
-    if (-not $SkipSmokeTest) {
-        Write-Host 'smoke test: coder-doctor via the entrypoint ...' -ForegroundColor Cyan
-        docker run --rm $Tag coder-doctor
-        if ($LASTEXITCODE -ne 0) { throw 'smoke test FAILED' }
-        Write-Host 'smoke test passed' -ForegroundColor Green
-    }
 }
 
 function Invoke-Coder {
@@ -1134,12 +1220,16 @@ function Invoke-Coder {
         url            reprint the last auth URL
         vision         open this folder's Vision in the host browser
         doctor         in-container self-test
-        rebuild        rebuild the image
+        pull           pull the published image (-Tag for another tag)
+        rebuild        alias of pull; images are built by Coder-Build
         clean          remove this project's container (shared volumes and Vision data stay)
     .PARAMETER Rest
         Remaining arguments, passed to the subcommand.
     .PARAMETER Path
         Project folder to key off. Defaults to the current directory.
+    .PARAMETER Tag
+        For pull: the image tag to fetch instead of CODER_IMAGE_TAG - latest,
+        a release version such as 1.4.0, or cdh-<version>.
     .PARAMETER IsolateNodeModules
         Put node_modules in a container-local volume instead of the bind mount.
         Much faster on Windows, at the cost of node_modules being invisible
@@ -1154,19 +1244,40 @@ function Invoke-Coder {
         coder forward 37727
         Forward an OAuth redirect port from a second terminal.
     .EXAMPLE
-        coder rebuild
-        Rebuild the image. ./dep/scripts/build.ps1 is the form that takes options.
+        coder pull
+        Pull <CODER_IMAGE>:<CODER_IMAGE_TAG>, the image new containers start from.
+    .EXAMPLE
+        coder pull -Tag 1.4.0
+        Pull one release. Set CODER_IMAGE_TAG in .env to start containers from it.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Position=0)]
-        [ValidateSet('','ssh','start','up','stop','restart','rebuild','status','list',
+        [ValidateSet('','ssh','start','up','stop','restart','pull','rebuild','status','list',
                      'exec','pwsh','logs','forward','url','vision','doctor','clean')]
         [string]$Command = 'ssh',
         [Parameter(Position=1, ValueFromRemainingArguments=$true)][string[]]$Rest,
         [string]$Path = $PWD.Path,
-        [switch]$IsolateNodeModules
+        [string]$Tag,
+        [switch]$IsolateNodeModules,
+        # The options the old local image build took.
+        # Hidden, and accepted only to be refused with a message that says where
+        # images are built now, rather than PowerShell's "no such parameter".
+        [Parameter(DontShow)][switch]$NoBrowser,
+        [Parameter(DontShow)][switch]$NoCache,
+        [Parameter(DontShow)][switch]$Pull,
+        [Parameter(DontShow)][switch]$SkipSmokeTest,
+        [Parameter(DontShow)][string]$PacVersion,
+        [Parameter(DontShow)][string]$CodexVersion,
+        [Parameter(DontShow)][string]$PwshVersion,
+        [Parameter(DontShow)][string]$AgentHarness
     )
+
+    $buildOptions = @('NoBrowser','NoCache','Pull','SkipSmokeTest','PacVersion','CodexVersion','PwshVersion','AgentHarness')
+    $oldOptions = @($buildOptions | Where-Object { $PSBoundParameters.ContainsKey($_) } | ForEach-Object { "-$_" })
+    if ($oldOptions) {
+        throw "$($oldOptions -join ', ') is a build option, and coder no longer builds: images are built in the Coder-Build repository. coder pull fetches the published image."
+    }
 
     $key = Get-CoderKey -Path $Path
 
@@ -1182,6 +1293,7 @@ function Invoke-Coder {
             # arguments, and the drift check below compares against the same
             # values rather than re-resolving them.
             $dotenv = Get-CoderDotEnv
+            $image  = Resolve-CoderImage -DotEnv $dotenv
 
             $status = Get-CoderStatus $key.Name
             $visionPort = $null
@@ -1189,7 +1301,8 @@ function Invoke-Coder {
             switch ($status) {
                 'running' { }
                 'paused'  { docker unpause $key.Name | Out-Null }
-                'absent'  { Test-CoderImageHarness -DotEnv $dotenv
+                'absent'  { Assert-CoderImage -Image $image
+                            Test-CoderImageHarness -DotEnv $dotenv -Image $image
                             $visionPort = Resolve-CoderPort -Key $key -State $state -Kind vision
                             $harnessPort = Resolve-CoderPort -Key $key -State $state -Kind harness
                             Write-Host "Creating $($key.Name) on port $port ..." -ForegroundColor Cyan
@@ -1197,13 +1310,13 @@ function Invoke-Coder {
                             # environment it was born with, so this is the last
                             # moment the fix is an edit rather than a `coder clean`.
                             Show-CoderProviderGap -ContainerEnv (Get-CoderContainerEnv -DotEnv $dotenv) -DotEnv $dotenv
-                            New-CoderContainer -Key $key -Port $port -VisionPort $visionPort -HarnessPort $harnessPort -PublicKey $pub -DotEnv $dotenv -IsolateNodeModules:$IsolateNodeModules }
+                            New-CoderContainer -Key $key -Port $port -VisionPort $visionPort -HarnessPort $harnessPort -PublicKey $pub -DotEnv $dotenv -Image $image -IsolateNodeModules:$IsolateNodeModules }
                 default   { docker start $key.Name | Out-Null }
             }
             # A container we just created is correct by construction; anything
             # older may predate the current .env.
             if ($status -ne 'absent') {
-                Show-CoderEnvDrift -Name $key.Name -DotEnv $dotenv
+                Show-CoderEnvDrift -Name $key.Name -DotEnv $dotenv -Image $image
                 $visionPort = Get-CoderVisionPort -Key $key -State $state
                 $harnessPort = Get-CoderHarnessPort -Key $key -State $state
             }
@@ -1327,10 +1440,22 @@ function Invoke-Coder {
             }
         }
 
-        # Builds with every default. ./dep/scripts/build.ps1 is the form that takes
-        # options; this one is here because it reads naturally next to
-        # `coder clean`.
-        'rebuild' { Invoke-CoderBuild }
+        # pull fetches the published image; rebuild is its old name, kept so
+        # muscle memory and old notes still work. A tag may come as -Tag or as
+        # the one word after the command. Anything shaped like an option is a
+        # leftover build flag and is refused with the reason.
+        { $_ -in 'pull','rebuild' } {
+            if ($Command -eq 'rebuild') {
+                Write-Host 'note: rebuild now pulls the published image; images are built by Coder-Build' -ForegroundColor Yellow
+            }
+            $words = @($Rest | Where-Object { $_ })
+            if ($words | Where-Object { "$_" -like '-*' }) {
+                throw "$(@($words | Where-Object { "$_" -like '-*' }) -join ', ') is not a pull option: images are built in the Coder-Build repository. usage: coder pull [-Tag <tag>]"
+            }
+            if ($words.Count -gt 1 -or ($words.Count -eq 1 -and $Tag)) { throw 'usage: coder pull [-Tag <tag>]' }
+            $want = if ($Tag) { $Tag } elseif ($words.Count -eq 1) { "$($words[0])" } else { $null }
+            Invoke-CoderPull -Tag $want
+        }
 
         'clean' {
             docker stop $key.Name 2>$null | Out-Null
@@ -1357,11 +1482,13 @@ function Get-CoderContainer {
     param()
 
     Assert-CoderDocker
+    # A teardown must not fail on a bad CODER_IMAGE_TAG; the labels still find
+    # every container coder made.
+    $filters = @('label=coder.managed=1', 'label=com.docker.compose.project=coder')
+    try { $filters += "ancestor=$(Resolve-CoderImage)" } catch { Write-Verbose "no image filter: $($_.Exception.Message)" }
     $seen  = [System.Collections.Generic.HashSet[string]]::new()
     $found = @()
-    foreach ($filter in @('label=coder.managed=1',
-                          'label=com.docker.compose.project=coder',
-                          "ancestor=$script:Image")) {
+    foreach ($filter in $filters) {
         $rows = docker ps --all --no-trunc --filter $filter --format '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}' 2>$null
         if ($LASTEXITCODE -ne 0) { continue }
         foreach ($row in @($rows)) {
@@ -1610,30 +1737,32 @@ function Get-CoderVolume {
 function Get-CoderImage {
     <#
     .SYNOPSIS
-        Every tag in the repository $script:Image names.
+        Every tag in the resolved image's repository, plus legacy local coder:* tags.
     .DESCRIPTION
-        One entry PER TAG, not per image id, and that is the point:
-        dep/scripts/build.ps1 tags each build both `coder:latest` and
-        `coder:<yyyyMMdd>`, which are two references to one image. Removing the
-        first only untags it; the image goes when its last tag does. Handing
-        back both references is what makes the loop in Remove-Coder correct
-        without knowing any of that.
+        One entry PER TAG, not per image id, and that is the point: a pulled
+        release is often both `latest` and `1.4.0`, which are two references to
+        one image. Removing the first only untags it; the image goes when its
+        last tag does. Handing back both references is what makes the loop in
+        Remove-Coder correct without knowing any of that.
 
-        The repository is derived from $script:Image rather than spelled again,
-        so retagging the image in one place retags it everywhere.
+        The repository is derived from Resolve-CoderImage rather than spelled
+        again, so CODER_IMAGE decides it everywhere. `coder:*` is what images
+        built on this machine were tagged before Coder-Build published them.
     #>
     [CmdletBinding()]
-    param()
-    $repo = ($script:Image -split ':')[0]
+    param($DotEnv)
+    $repos = @($script:LegacyImageRepo)
+    try { $repos += Get-CoderImageRepository -Reference (Resolve-CoderImage -DotEnv $DotEnv) }
+    catch { $repos += $script:DefaultImage }
     $rows = docker image ls --format '{{.Repository}}|{{.Tag}}|{{.ID}}' 2>$null
     if ($LASTEXITCODE -ne 0) { return @() }
 
     foreach ($row in @($rows)) {
         if ([string]::IsNullOrWhiteSpace($row)) { continue }
         $r, $t, $id = "$row" -split '\|', 3
-        if ($r -ne $repo) { continue }
-        # An untagged build leftover has no reference to remove it by; its id
-        # is the only handle, and `docker image rm <id>` takes it.
+        if ($repos -notcontains $r) { continue }
+        # An untagged leftover has no reference to remove it by; its id is
+        # the only handle, and `docker image rm <id>` takes it.
         [pscustomobject]@{
             Reference = if ($t -and $t -ne '<none>') { "${r}:${t}" } else { $id }
             Id        = $id
@@ -1688,7 +1817,7 @@ function Show-CoderNukeWarning {
     Write-Host '    state.json, so each folder comes back on the port it had' -ForegroundColor DarkGray
     Write-Host '    every Docker container, image and volume this module does not own' -ForegroundColor DarkGray
     Write-Host ''
-    Write-Host '  Afterwards: coder rebuild, then coder, and sign in again.' -ForegroundColor DarkGray
+    Write-Host '  Afterwards: coder pull, then coder, and sign in again.' -ForegroundColor DarkGray
     Write-Host ''
 }
 
@@ -1711,7 +1840,8 @@ function Remove-Coder {
           1. every coder container, stopped and removed, through Stop-Coder
           2. the known_hosts file beside state.json, through the same call
           3. the coder-owned named volumes
-          4. every tag in the coder image repository
+          4. every tag in the image repository CODER_IMAGE names, and any
+             legacy local coder:* tags
 
         SCOPE, since the name promises more than it does: coder-owned objects
         only. Containers are found the way `coder list` finds them - by
@@ -1719,11 +1849,6 @@ function Remove-Coder {
         images are matched by name, in Select-CoderVolumeName and
         Get-CoderImage, which document how. Unrelated Docker work on this
         machine is not touched, and this is NOT `docker system prune`.
-
-        Build cache and dangling layers are also left alone. They belong to
-        BuildKit rather than to any image, so nothing here can attribute them to
-        coder; `docker builder prune` is the command that clears them, and it is
-        printed at the end rather than run.
 
         state.json survives, for the reason Stop-Coder gives: its entries
         reserve each project's SSH port, and keeping them is what puts a folder
@@ -1868,8 +1993,7 @@ function Remove-Coder {
         $tail   = if ($failed) { ", $failed failed" } else { '' }
         Write-Host "nukecoder: $gone object(s) removed$tail" -ForegroundColor $(
             if ($failed) { 'Yellow' } else { 'Green' })
-        Write-Host '  build cache and dangling layers are BuildKit''s, not coder''s - docker builder prune clears those.' -ForegroundColor DarkGray
-        Write-Host '  next: coder rebuild, then coder' -ForegroundColor DarkGray
+        Write-Host '  next: coder pull, then coder' -ForegroundColor DarkGray
     }
 
     if ($PassThru) { $results }
@@ -1878,7 +2002,7 @@ function Remove-Coder {
 # ------------------------------------------------------------------ splash --
 # The host-side greeting, printed by the module at the end of Import-Module.
 #
-# The container has its own splash (dep/docker/bin/coder-banner) and this is
+# The container has its own splash (the image's coder-banner) and this is
 # deliberately NOT that one. coder-banner reports a live toolchain into an SSH
 # session, so it probes versions and caches them; this side may not even have an
 # image yet, so it teaches the four commands that get you one. What the two
@@ -1922,8 +2046,8 @@ $script:SplashGradient = @('Yellow','Yellow','DarkYellow','Red',
 # up whatever the longest label happens to be.
 $script:SplashCommands = @(
     @{ Cmd = 'coder';             Text = "💻 - start this folder's container and open a shell in it" },
-    @{ Cmd = 'coder rebuild';     Text = '💻 - build the coder:latest image every container starts from' },
-    @{ Cmd = 'coder list';        Text = '💻 - every managed container, with its port and project folder' },
+    @{ Cmd = 'coder pull';        Text = '💻 - pull the published image every container starts from' },
+    @{ Cmd = 'coder list';        Text = '💻 - every managed container, with its port, Vision URL and project folder' },
     @{ Cmd = 'killcoder';         Text = '🔪 - stop every managed container, leaving them on disk' },
     @{ Cmd = 'killcoder -Remove'; Text = '🔪 - stop and delete them; the shared volumes survive' },
     @{ Cmd = 'nukecoder';         Text = '💣 - delete the volumes and image too - warns, then asks y/n' }
@@ -2019,14 +2143,14 @@ function Show-CoderSplash {
 
     Write-Host "`n  Get-Help coder -Full lists every subcommand." -ForegroundColor DarkGray
     Write-Host "`n  FIRST TIME HERE? Run " -ForegroundColor Cyan -NoNewline
-    Write-Host " coder rebuild " -BackgroundColor Red -ForegroundColor Black -NoNewline
+    Write-Host " coder pull " -BackgroundColor Red -ForegroundColor Black -NoNewline
     Write-HOst " to get started with your first instance, enjoy!  `n" -ForegroundColor Cyan
 }
 
 Set-Alias -Name coder -Value Invoke-Coder
 Set-Alias -Name killcoder -Value Stop-Coder
 Set-Alias -Name nukecoder -Value Remove-Coder
-Export-ModuleMember -Function Invoke-Coder, Get-CoderKey, Get-CoderContainer, Stop-Coder, Remove-Coder `
+Export-ModuleMember -Function Invoke-Coder, Invoke-CoderPull, Get-CoderKey, Get-CoderContainer, Stop-Coder, Remove-Coder `
                     -Alias coder, killcoder, nukecoder
 if (Test-CoderSplashWanted) { Show-CoderSplash }
 

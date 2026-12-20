@@ -1,5 +1,0 @@
-[c]laude
-[a]nthropic
-[o]pus[ -]?[0-9]
-[s]onnet[ -]?[0-9]
-[h]aiku[ -]?[0-9]
