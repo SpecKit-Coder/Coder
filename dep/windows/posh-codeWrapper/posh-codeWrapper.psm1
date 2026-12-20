@@ -763,10 +763,37 @@ function Get-CoderHarnessPort {
     Get-CoderHarnessLabel $Key.Name
 }
 
+function Get-CoderHarnessWebUrl {
+    <#
+    .SYNOPSIS
+        The Harness web UI URL with its access token, from the coder-harness-web the image starts
+        at boot. cdh web mints a new token on every start, so it is read back each time. Returns
+        $null when the UI is not running, and 'unsupported' for an image whose launcher predates
+        `url` and would run the server in the foreground instead.
+    #>
+    param([string]$Name, [int]$Tries = 30)
+    docker exec $Name grep -q HARNESS_WEB_PIDFILE /usr/local/bin/coder-harness-web 2>$null
+    if ($LASTEXITCODE -ne 0) { return 'unsupported' }
+    for ($i = 0; $i -lt $Tries; $i++) {
+        $u = docker exec -u coder $Name coder-harness-web url 2>$null
+        if ($LASTEXITCODE -eq 0 -and $u) { return ([string]$u).Trim() }
+        # Exit 3 is "not running": past the first seconds after boot it is an answer.
+        if ($LASTEXITCODE -eq 3 -and $i -ge 6) { return $null }
+        Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+
 function Show-CoderHarnessUrl {
     param([string]$Name, $Port)
-    if ($Port) { Write-Host "Harness: http://localhost:$Port (start it in the container with coder-harness-web)" -ForegroundColor Green; return }
-    Write-Host "Harness: $Name has no Harness port (created before it was published); coder clean; coder start" -ForegroundColor DarkGray
+    if (-not $Port) {
+        Write-Host "Harness: $Name has no Harness port (created before it was published); coder clean; coder start" -ForegroundColor DarkGray
+        return
+    }
+    $u = Get-CoderHarnessWebUrl -Name $Name
+    if ($u -eq 'unsupported') { Write-Host "Harness: http://127.0.0.1:$Port (start it in the container with coder-harness-web)" -ForegroundColor Green }
+    elseif ($u) { Write-Host "Harness: $u" -ForegroundColor Green }
+    else { Write-Host "Harness: http://127.0.0.1:$Port is not running; in the container: coder-harness-web" -ForegroundColor Yellow }
 }
 
 function Show-CoderVisionUrl {
@@ -1403,12 +1430,17 @@ function Invoke-Coder {
             $status = Get-CoderStatus $key.Name
             $visionPort = Get-CoderVisionPort -Key $key -State (Get-CoderState)
             $harnessPort = Get-CoderHarnessPort -Key $key -State (Get-CoderState)
+            $harnessUrl = if ($harnessPort) { "http://127.0.0.1:$harnessPort" }
+            if ($harnessPort -and $status -eq 'running') {
+                $u = Get-CoderHarnessWebUrl -Name $key.Name -Tries 1
+                if ($u -and $u -ne 'unsupported') { $harnessUrl = $u }
+            }
             [pscustomobject]@{
                 PSTypeName = 'Coder.ProjectStatus'
                 Path = $key.Path; Container = $key.Name
                 Status = $status; Mount = $key.Mount
                 Vision = $(if ($visionPort) { "http://localhost:$visionPort" })
-                Harness = $(if ($harnessPort) { "http://localhost:$harnessPort" })
+                Harness = $harnessUrl
             }
             if (-not $visionPort -and $status -ne 'absent') { Show-CoderVisionUrl -Name $key.Name -Port $null }
         }
