@@ -1,0 +1,46 @@
+# Sourced (never executed) from /etc/profile.d/10-coder.sh.
+#
+# pac stores auth PROFILES at ~/.local/share/Microsoft/PowerAppsCli but puts the
+# TOKEN CACHE in the Secret Service via libsecret. A container has no D-Bus
+# session bus and no keyring daemon, so without this pac cannot persist tokens.
+#
+# THE RECIPE IS FUSSY - all three of these were established by testing:
+#
+#   1. Two steps, not one. `--unlock --components=secrets` alone starts the
+#      daemon but leaves NO login collection, and every store then fails with
+#      "Object does not exist at path /org/freedesktop/secrets/collection/login".
+#      `--login` CREATES and unlocks the collection; `--start --components=secrets`
+#      then exposes it. Both are required.
+#   2. printf '\n', not printf ''. The daemon reads a password line from stdin;
+#      a bare newline is the empty password. An immediate EOF is not.
+#   3. Do NOT pre-create ~/.local/share/keyrings/default. Let the daemon do it.
+#
+# `dbus-run-session -- cmd` is the usually-cited pattern but is WRONG for sshd:
+# it wraps a command, whereas an SSH login shell needs the bus already present
+# in its own environment. dbus-launch + eval is the per-session equivalent.
+#
+# Every step is non-fatal: if pac turns out to have a working file-cache
+# fallback, this is harmless rather than a breakage.
+
+if [ -z "${CODER_KEYRING_READY:-}" ]; then
+
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-launch >/dev/null 2>&1; then
+        eval "$(dbus-launch --sh-syntax 2>/dev/null)" || true
+        export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
+    fi
+
+    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gnome-keyring-daemon >/dev/null 2>&1; then
+        mkdir -p "$HOME/.local/share/keyrings" 2>/dev/null || true
+
+        # Step 1: create (first run) or unlock (restart, from the persisted
+        # volume) the login collection with an empty password.
+        eval "$(printf '\n' | gnome-keyring-daemon --daemonize --login 2>/dev/null)" || true
+        export GNOME_KEYRING_CONTROL SSH_AUTH_SOCK
+
+        # Step 2: expose it as the Secret Service that libsecret talks to.
+        eval "$(gnome-keyring-daemon --start --components=secrets 2>/dev/null)" || true
+        export GNOME_KEYRING_CONTROL SSH_AUTH_SOCK
+    fi
+
+    export CODER_KEYRING_READY=1
+fi

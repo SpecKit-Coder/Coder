@@ -1,0 +1,5 @@
+{
+  "_comment": "Template for a CODER_LLM_NAMES entry named llamacpp, e.g. http://host.docker.internal:8080/v1 in its CODER_LLM_URLS slot. Start llama-server with --jinja (tool calling) and, on Linux, --host 0.0.0.0 so the container can reach it. The loaded model is discovered from /v1/models; a single-model server ignores the model id anyway. provider stays openai: the /v1 root in CODER_LLM_URLS is used as-is. codex.props reads llama-server's /props for the loaded model's context window and image support (--mmproj); give the server a context of 32768 or more (-c), Codex's own prompt alone is about 10K tokens.",
+  "requiresKey": false,
+  "codex": { "instructions": "coder", "props": true }
+}

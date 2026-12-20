@@ -1,0 +1,8 @@
+#!/bin/sh
+# Catches .NET Process.Start(UseShellExecute:true), which pac uses; .NET shells
+# out to whatever `xdg-open` is on PATH. /usr/local/bin precedes /usr/bin and
+# xdg-utils is deliberately NOT installed, so this is the only xdg-open here.
+#
+# This file exists ONLY as a redirect. The real shim must keep a name that does
+# not contain "xdg-open" - see the header of coder-browser for why.
+exec /usr/local/bin/coder-browser "$@"

@@ -1,0 +1,103 @@
+# /etc/environment - read by pam_env for EVERY PAM session.
+#
+# This is the ONLY layer that reaches `ssh host 'some command'`: a
+# non-interactive, non-login shell that sources no startup files at all.
+# Dockerfile ENV does NOT reach an sshd session - sshd builds each session's
+# environment from PAM, /etc/environment and shell startup files.
+#
+# pam_env cannot expand $HOME, so anything $HOME-relative lives in
+# /etc/profile.d/10-coder.sh instead.
+PATH="/usr/local/bin:/opt/nodetools/bin:/opt/pac:/usr/share/dotnet:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+DOTNET_ROOT="/usr/share/dotnet"
+DOTNET_CLI_TELEMETRY_OPTOUT="1"
+DOTNET_NOLOGO="1"
+CODEX_HOME="/home/coder/.codex"
+# Copilot CLI's config, auth store and session history, bind-mounted from
+# ~/.coder/cop on the host so a `coder clean` does not throw away the sign-in.
+# Every project container mounts the same host folder, so sessions and sign-in
+# are shared across projects. See docs/tool-copilot.md.
+#
+# The literal /home/coder rather than $HOME: pam_env does no expansion. Same
+# compromise as CODEX_HOME above; the uid and home are fixed by the
+# Dockerfile's useradd and coder-verify asserts they agree.
+COPILOT_HOME="/home/coder/.copilot"
+# Claude Code's config, bind-mounted from ~/.coder/cld. Without it a bare
+# `claude` writes .claude.json into $HOME, which is container overlay.
+CLAUDE_CONFIG_DIR="/home/coder/.claude"
+# /opt/nodetools is IMAGE state, not a volume: a self-update survives until the
+# container is recreated and then silently vanishes, so the version you
+# debugged is not the version you get back. Pinned in the image, moved by a
+# rebuild.
+#
+# MEASURED against the shipped 1.0.86, not taken from the web docs:
+# `copilot help environment` documents COPILOT_AUTO_UPDATE as 'set to "false" to
+# disable downloading updated CLI versions automatically', and notes that
+# auto-update is ON by default outside CI. So this is the right lever.
+COPILOT_AUTO_UPDATE="false"
+PLAYWRIGHT_BROWSERS_PATH="/opt/playwright"
+BROWSER="/usr/local/bin/coder-browser"
+# UTF-8 or every TUI in the image draws box-drawing characters as mojibake.
+# C.UTF-8 rather than en_US.UTF-8 because it is built into glibc and needs no
+# `locales` package: `locale -a` in this image lists exactly C, C.utf8, POSIX.
+# NOTE: sshd's `AcceptEnv LANG LC_*` lets a client override this per session,
+# and 10-coder.sh validates what arrives. A non-interactive `ssh host 'cmd'`
+# sources no profile, so for that session type this line is the whole story.
+LANG="C.UTF-8"
+# With EDITOR, VISUAL and GIT_EDITOR all unset, git falls through to its Debian
+# compiled default - the bare name `editor` - and /usr/bin/editor does not exist
+# here, because no editor package and no update-alternatives entry ever put one
+# there. MEASURED before: `git var GIT_EDITOR` -> `editor`, and `git commit`
+# with no -m -> "error: cannot run editor: No such file or directory". Under
+# TERM=dumb, which is what `ssh host 'git commit'` gets, it is "fatal: Terminal
+# is dumb, but EDITOR unset" instead.
+EDITOR="/usr/local/bin/nvim"
+VISUAL="/usr/local/bin/nvim"
+# The runtime directory for per-session, per-boot state. pam_systemd normally
+# creates /run/user/<uid> and sets this; there is no systemd in a container, so
+# until the entrypoint started creating it the directory did not exist and this
+# variable was unset.
+#
+# pam_env cannot run a command, so the uid is written out as a literal: the
+# DEFAULT one. The Dockerfile's CODER_UID build arg (1001 unless a Linux host
+# passes its own) is sed'ed over it right after the COPY, and coder-verify
+# asserts the result agrees with `id -u coder`; the entrypoint and 10-coder.sh
+# both derive it with `id -u` instead.
+#
+# What it buys: termide keeps a detached session's socket and .info file in
+# $XDG_RUNTIME_DIR/termide/. MEASURED (termide 0.35.0) - with this unset termide
+# does not fail, it falls back to $HOME/.local/share/termide/run, which here is
+# the coder-secrets NAMED VOLUME shared by every project container. A socket
+# there outlives its process, its session and its container. /run is overlay, so
+# this path gives a runtime directory the per-boot lifetime it is supposed to
+# have.
+XDG_RUNTIME_DIR="/run/user/1001"
+# lazygit's base config is image state in /opt; the user's is on the coder-config
+# volume. LG_CONFIG_FILE is a comma-separated list merged LEFT TO RIGHT, so the
+# user's file wins, which is the precedence we want.
+#
+# The literal /home/coder rather than $HOME: pam_env does no expansion. This is
+# the same compromise CODEX_HOME already makes above, and the uid
+# and home are fixed by Dockerfile:343 and Dockerfile:395.
+#
+# MEASURED (lazygit 0.65.1): a file named here that does not exist is FATAL -
+# "stat <path>: no such file or directory", exit 1, at any position in the list.
+# The entrypoint installs the second file on every boot so this cannot happen;
+# see dep/docker/entrypoint.sh. A container started with --entrypoint has neither
+# the file nor any of the entrypoint's other work.
+LG_CONFIG_FILE="/opt/lazygit/config.yml,/home/coder/.config/lazygit/config.yml"
+# The prompt. CODER_POSH_THEME is re-written here by the entrypoint on every
+# boot, the same way CODER_WORKDIR is, so a `docker run -e` reaches an sshd
+# session. The value below is the fallback for a container started with
+# --entrypoint, where none of that has run.
+POSH_THEMES_PATH="/opt/oh-my-posh/themes"
+CODER_POSH_THEME="powerline"
+# The agent harness level the image was built at. The build argument does not exist at
+# runtime and pam_env cannot expand one, so the Dockerfile rewrites this default to the
+# built value; coder-verify asserts that it, 10-coder.sh and the Dockerfile ENV agree.
+CODER_AGENT_HARNESS="1"
+# The Vision server's static settings. The Dockerfile rewrites each line from its ENV, and
+# coder-verify asserts that all three layers agree.
+VISION_HOME="/opt/vision"
+VISION_HOST="0.0.0.0"
+VISION_PORT="9999"
+VISION_DATA_DIR="/data/vision"

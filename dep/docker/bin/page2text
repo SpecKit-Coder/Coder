@@ -1,0 +1,96 @@
+#!/usr/bin/env node
+/*
+ * page2text - render a JS-heavy page to clean text or markdown.
+ *
+ * w3m/lynx/links2 handle static pages far faster and are still the right tool
+ * there. This exists because Microsoft Learn, make.powerapps.com and pa app
+ * run's Local Play surface are client-rendered: a non-JS fetcher returns an
+ * empty shell for exactly the pages this container needs to read.
+ */
+'use strict';
+const NM = '/opt/nodetools/lib/node_modules';
+module.paths.unshift(NM);
+
+function req(n) {
+  try { return require(require.resolve(n, { paths: [NM] })); }
+  catch (e) { console.error(`page2text: missing dependency '${n}'. Built with WITH_BROWSER=0?`); process.exit(3); }
+}
+
+const args = process.argv.slice(2);
+if (!args.length || args.includes('-h') || args.includes('--help')) {
+  console.log(`usage: page2text <url> [options]
+
+  --markdown          convert the extracted article to markdown
+  --full              whole-body innerText, skip Readability
+                      (use for app UIs that have no "article")
+  --wait-for <sel>    CSS selector to await before extracting (SPA routes)
+  --timeout <ms>      navigation timeout, default 30000
+  --screenshot <path> also save a full-page PNG
+  --json              emit {url,title,byline,excerpt,text}
+`);
+  process.exit(args.length ? 0 : 1);
+}
+
+const url = args[0];
+const opt = (n, d) => { const i = args.indexOf(n); return i > -1 && args[i + 1] ? args[i + 1] : d; };
+const has = (n) => args.includes(n);
+const timeout = parseInt(opt('--timeout', '30000'), 10);
+
+(async () => {
+  const { chromium } = req('playwright');
+  const browser = await chromium.launch({
+    headless: true,
+    // --no-sandbox: no user-namespace privileges in this container.
+    // --disable-dev-shm-usage: the default 64MB /dev/shm crashes Chromium,
+    // which on a ~2GB Docker VM is a near-certainty rather than a theory.
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+  });
+  let code = 0;
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 1600 } });
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
+    const sel = opt('--wait-for', null);
+    if (sel) await page.waitForSelector(sel, { timeout });
+    else await page.waitForLoadState('networkidle', { timeout }).catch(() => {});
+
+    const shot = opt('--screenshot', null);
+    if (shot) await page.screenshot({ path: shot, fullPage: true });
+
+    const title = await page.title();
+    let text, byline = null, excerpt = null, html = null;
+
+    if (has('--full')) {
+      text = await page.evaluate(() => document.body.innerText);
+    } else {
+      const dom = await page.content();
+      const { JSDOM } = req('jsdom');
+      const { Readability } = req('@mozilla/readability');
+      const doc = new JSDOM(dom, { url }).window.document;
+      const art = new Readability(doc).parse();
+      if (art && art.textContent && art.textContent.trim().length > 120) {
+        text = art.textContent; byline = art.byline; excerpt = art.excerpt; html = art.content;
+      } else {
+        // Readability found nothing useful - fall back rather than print nothing.
+        text = await page.evaluate(() => document.body.innerText);
+      }
+    }
+
+    if (has('--markdown')) {
+      const TurndownService = req('turndown');
+      const td = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' });
+      text = html ? td.turndown(html) : text;
+    }
+
+    if (has('--json')) {
+      process.stdout.write(JSON.stringify({ url, title, byline, excerpt, text }, null, 2) + '\n');
+    } else {
+      process.stdout.write(`# ${title}\n${url}\n\n${(text || '').trim()}\n`);
+    }
+  } catch (e) {
+    console.error(`page2text: ${e.message}`);
+    code = 1;
+  } finally {
+    await browser.close();
+  }
+  process.exit(code);
+})();

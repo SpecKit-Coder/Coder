@@ -1,0 +1,24 @@
+Port 22
+HostKey /etc/ssh/keys/ssh_host_ed25519_key
+
+AllowUsers jump
+PermitRootLogin no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+AuthorizedKeysFile /home/jump/.ssh/authorized_keys
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+
+# ssh -J opens a direct-tcpip channel, which needs local forwarding; remote forwards stay off.
+AllowTcpForwarding local
+PermitOpen *:22
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+GatewayPorts no
+PermitTunnel no
+X11Forwarding no
+
+PermitTTY no
+ForceCommand /sbin/nologin
+
+PidFile /run/sshd.pid
