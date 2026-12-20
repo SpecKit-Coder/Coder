@@ -1,8 +1,0 @@
-{
-  "_comment": "Template for a CODER_LLM_NAMES entry named openai, with https://api.openai.com/v1 in its CODER_LLM_URLS slot. Native tool calling works, so no compat shim is needed, and the endpoint serves /responses.",
-  "default": "gpt-5.1",
-  "requiresKey": true,
-  "models": {
-    "gpt-5.1": {}
-  }
-}

@@ -37,8 +37,8 @@ sudo usermod -aG docker "$USER"
 Get the code:
 
 ```
-git clone https://github.com/iFlip721/coder.git
-cd coder
+git clone https://github.com/SpecKit-Coder/Coder.git
+cd Coder
 ```
 
 Then run the installer for your system.
@@ -127,7 +127,9 @@ Codex lists the starting endpoint's models in `/model`. To start on a model of a
 
 | Setting | What it does |
 |---|---|
-| `CODER_AGENT_HARNESS` | agent level, 1 to 4 (default 1): 1 is Codex (`cdx`), 2 adds Copilot, 3 Antigravity, 4 `cld` |
+| `CODER_IMAGE` | the image containers start from, default `ghcr.io/speckit-coder/coder` |
+| `CODER_IMAGE_TAG` | which published build to use, default `latest`. A release version such as `1.4.0` pins one; this repository's Releases page lists them |
+| `CODER_AGENT_HARNESS` | agent level, 1 to 4 (default 1): 1 is Codex (`cdx`), 2 adds Copilot, 3 Antigravity, 4 `cld`. The published image carries all four; the level picks which agents' settings folders a container gets |
 | `CODER_LLM_NAMES`, `CODER_LLM_URLS`, `CODER_LLM_KEYS` | `cn` model endpoints, matched by position |
 | `CODER_LLM_MODEL` | model `cn` starts on, as `name/model`, instead of the first endpoint's default. Every container start resets to it |
 | `COPILOT_GITHUB_TOKEN`, `COPILOT_MODEL` | Copilot sign-in token and model |
@@ -141,19 +143,19 @@ Codex lists the starting endpoint's models in `/model`. To start on a model of a
 | `CODER_VISION_PORT` | only for `docker compose up`: the host port Vision is published on, default 24022. `coder` ignores it and works out a port per folder |
 | `CODER_HARNESS_PORT` | only for `docker compose up`: the host port the Coder Harness web UI is published on, default 26022. `coder` ignores it and works out a port per folder in 26000-27999 |
 
-## 4. Build and start
+## 4. Get the image and start
 
-Build the image once. This downloads a lot, so the first build takes a while:
+CODER does not build anything on your computer. Its image is built by the [Coder-Build](https://github.com/SpecKit-Coder/Coder-Build) repository and published to this repository's **Packages**, with each versioned build also listed under **Releases**. Fetch it once. It is several GB, so the first pull takes a while:
 
 ```
-coder rebuild
+coder pull
 ```
 
-To skip Chromium (about 600 MB lighter, but `page2text` stops working), build with `coder rebuild --no-browser` on macOS and Linux. On Windows, `coder rebuild` takes no options, so run this from your checkout instead:
+`coder` also pulls it by itself the first time it needs it. Run `coder pull` again whenever you want the newest build; `coder rebuild` still works and does the same. To stay on one build, set `CODER_IMAGE_TAG` to a release version (section 3). With `docker compose`, `docker compose pull` does the same.
 
-```powershell
-./dep/scripts/build.ps1 -NoBrowser
-```
+If the pull says `unauthorized` or `denied`, the package is not public yet. Sign in with a GitHub token that has `read:packages`: `docker login ghcr.io`.
+
+**Native Linux (Docker Engine):** `coder` passes your user and group ids to the container, and the container's `coder` user takes them when it starts, so it can write to your projects. Ids outside 1000-60000 are left alone. With `docker compose`, set `CODER_HOST_UID` and `CODER_HOST_GID` to the output of `id -u` and `id -g`.
 
 Then go to any project folder and start:
 
@@ -200,10 +202,10 @@ coder start
 
 `coder clean` removes only this folder's container. Your files, CODER's shared volumes and this folder's Vision data stay. `coder start` tells you which settings went stale.
 
-After changing `CODER_AGENT_HARNESS`, rebuild the image first:
+After changing `CODER_IMAGE` or `CODER_IMAGE_TAG`, pull first:
 
 ```
-coder rebuild
+coder pull
 coder clean
 coder start
 ```

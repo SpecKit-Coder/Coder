@@ -1,8 +1,8 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Installs posh-codeWrapper for the current user: the module, plus the build
-    context `coder rebuild` needs, copied out of this checkout.
+    Installs posh-codeWrapper for the current user: the module, plus the few
+    root files an installed copy needs, copied out of this checkout.
 
 .DESCRIPTION
     Copies into the PowerShell 7 CurrentUser module path, so `coder` autoloads
@@ -10,16 +10,16 @@
 
         <Documents>\PowerShell\Modules\posh-codeWrapper\<version>\
             posh-codeWrapper.psd1, posh-codeWrapper.psm1, posh-codeWrapper.format.ps1xml
-            Dockerfile, .dockerignore, .env.example
-            dep\docker\...            every COPY source the Dockerfile names
-            dep\scripts\build.ps1     what `coder rebuild` delegates to
-            .coder-install.json       where this copy came from
+            docker-compose.yml, .coder-root   what makes the folder a coder root
+            .env.example                      the settings template
+            .coder-install.json               where this copy came from
 
-    The module folder doubles as a Docker build context, which is why the
-    Dockerfile and dep\docker travel with it: `coder rebuild` from any prompt
-    finds them beside the module and needs no checkout. Everything else in the
-    repository - tests, lint settings, check scripts, docs - is for working ON
-    the module and stays behind.
+    Nothing here builds an image. Coder-Build publishes it, and `coder pull`
+    (or the first `coder` in a folder) pulls <CODER_IMAGE>:<CODER_IMAGE_TAG>.
+    docker-compose.yml and .coder-root make the module folder a coder root, so
+    the module finds itself from any prompt and needs no checkout. Everything
+    else in the repository - tests, lint settings, check scripts, docs - is for
+    working ON the module and stays behind.
 
     Settings do NOT live in the module folder. Every run of this script
     replaces that folder wholesale, and Documents is where OneDrive redirects
@@ -42,11 +42,11 @@
     \PowerShell\Modules.
 
 .EXAMPLE
-    pwsh -File .\install.ps1
+    pwsh -File .\install-windows.ps1
     Install, or upgrade in place.
 
 .EXAMPLE
-    pwsh -File .\install.ps1 -WhatIf
+    pwsh -File .\install-windows.ps1 -WhatIf
     Show what would be copied, replaced, removed and seeded, and stop there.
 #>
 [CmdletBinding(SupportsShouldProcess)]
@@ -64,70 +64,36 @@ $repo       = $PSScriptRoot
 $moduleName = 'posh-codeWrapper'
 
 # Everything an installed copy needs, as checkout path -> installed path. ONE
-# list: the copy loop reads it and nothing else decides what ships. The dep\
-# half keeps its checkout-relative path on purpose, so the Dockerfile's
-# `COPY dep/docker/...` lines mean the same thing in both build contexts.
-# dep/scripts/test.ps1 checks every Dockerfile COPY source against the result.
+# list: the copy loop reads it and nothing else decides what ships, and
+# dep/scripts/test.ps1 holds the installed folder to exactly this set.
+#   docker-compose.yml, .coder-root  make the folder a coder root (the module's
+#                                    Test-CoderRoot -Strict), the compose file
+#                                    being the other way to start the image
+#   .env.example                     the template the per-user .env is seeded from
 $payload = @(
     @{ From = "dep/windows/$moduleName/$moduleName.psd1"; To = "$moduleName.psd1" }
     @{ From = "dep/windows/$moduleName/$moduleName.psm1"; To = "$moduleName.psm1" }
     @{ From = "dep/windows/$moduleName/$moduleName.format.ps1xml"; To = "$moduleName.format.ps1xml" }
-    @{ From = 'Dockerfile';            To = 'Dockerfile' }
-    @{ From = '.dockerignore';         To = '.dockerignore' }
+    @{ From = 'docker-compose.yml';    To = 'docker-compose.yml' }
+    @{ From = '.coder-root';           To = '.coder-root' }
     @{ From = '.env.example';          To = '.env.example' }
-    @{ From = 'dep/docker';            To = 'dep/docker' }
-    @{ From = 'dep/scripts/build.ps1'; To = 'dep/scripts/build.ps1' }
-    @{ From = 'vision';                To = 'vision' }
 )
 
-# The shipped coder-harness build, read by the Dockerfile when CODER_HARNESS=1. A plain checkout has none.
-if (Test-Path -LiteralPath (Join-Path $repo 'coder-harness')) {
-    $payload += @{ From = 'coder-harness'; To = 'coder-harness' }
-}
-
-# Desktop litter a checkout picks up and an install should not carry.
-$noise = @('.DS_Store', 'Thumbs.db', 'desktop.ini')
-
-# Vision's dependencies and build output are rebuilt inside the image, so an install carries sources
-# only, and this folder is under Documents, which OneDrive syncs. MEASURED 2026-09-30: vision/ ships
-# 60 files, 131,068 bytes (77 KB of it the lockfile); the checkout's node_modules and dist make the
-# same folder 6,898 files and 150 MB. test-results and playwright-report are what an end-to-end run
-# leaves in a checkout, and .gitignore names them too.
-$skipDirs = @('node_modules', 'dist', '.turbo', 'test-results', 'playwright-report')
-
 # The module's $script:InstallMarker. It is how an installed copy knows it is
-# one, and so reads the per-user .env rather than one beside its Dockerfile.
+# one, and so reads the per-user .env rather than one beside its compose file.
 $marker = '.coder-install.json'
-
-function Get-PayloadFile {
-    param([string]$Directory)
-    foreach ($e in Get-ChildItem -LiteralPath $Directory -Force) {
-        if (-not $e.PSIsContainer) { $e; continue }
-        if ($skipDirs -contains $e.Name -or $e.LinkType) { continue }
-        Get-PayloadFile -Directory $e.FullName
-    }
-}
 
 function Copy-PayloadItem {
     param([string]$From, [string]$To)
-    if (Test-Path -LiteralPath $From -PathType Container) {
-        foreach ($f in Get-PayloadFile -Directory $From) {
-            if ($noise -contains $f.Name) { continue }
-            $dst = Join-Path $To ([IO.Path]::GetRelativePath($From, $f.FullName))
-            $null = New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent)
-            Copy-Item -LiteralPath $f.FullName -Destination $dst
-        }
-    } else {
-        $null = New-Item -ItemType Directory -Force -Path (Split-Path $To -Parent)
-        Copy-Item -LiteralPath $From -Destination $To
-    }
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path $To -Parent)
+    Copy-Item -LiteralPath $From -Destination $To
 }
 
 # ------------------------------------------------------------------ source --
 Step 'source'
 foreach ($p in $payload) {
     if (-not (Test-Path -LiteralPath (Join-Path $repo $p.From))) {
-        throw "$($p.From) is missing from $repo. Run install.ps1 from a complete checkout."
+        throw "$($p.From) is missing from $repo. Run install-windows.ps1 from a complete checkout."
     }
 }
 $manifestPath = Join-Path $repo "dep/windows/$moduleName/$moduleName.psd1"
@@ -148,7 +114,7 @@ Good "$moduleName $version from $repo$(if ($commit) { " @ $commit" })"
 # ------------------------------------------------------------- destination --
 if (-not $Destination) {
     if (-not $IsWindows) {
-        throw 'install.ps1 installs on Windows only for now. Pass -Destination to stage a copy somewhere else.'
+        throw 'install-windows.ps1 installs on Windows only for now. Pass -Destination to stage a copy somewhere else.'
     }
     $docs = [Environment]::GetFolderPath('MyDocuments')
     if (-not $docs) { throw 'Cannot resolve the Documents folder. Pass -Destination explicitly.' }
@@ -315,11 +281,11 @@ if (-not $WhatIfPreference) {
     Write-Host @"
   In a NEW PowerShell 7 session - the module autoloads:
 
-      notepad $envFile     # provider key and settings
-      coder rebuild        # build the coder:latest image, once
+      notepad $envFile     # provider key and settings (CODER_IMAGE_TAG picks a release)
+      coder pull           # fetch the published image (or let the first coder pull it)
       cd <your project>
       coder                # start this folder's container and open a shell
 
-  Re-run install.ps1 after pulling to upgrade. $envFile is never overwritten.
+  Re-run install-windows.ps1 after updating the checkout to upgrade the module. $envFile is never overwritten.
 "@ -ForegroundColor Gray
 }

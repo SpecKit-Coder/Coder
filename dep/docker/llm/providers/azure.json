@@ -1,7 +1,0 @@
-{
-  "_comment": "Template for a CODER_LLM_NAMES entry named azure. Its CODER_LLM_URLS slot is the v1 endpoint, e.g. https://<resource>.openai.azure.com/openai/v1/, which takes the key as a Bearer token like any OpenAI-compatible server. Model ids are DEPLOYMENT names, not model names - rename the entry below to match yours. The v1 endpoint serves both /chat/completions and /responses.",
-  "requiresKey": true,
-  "models": {
-    "my-deployment": { "contextLength": 128000, "maxTokens": 16384 }
-  }
-}

@@ -1,0 +1,2 @@
+# Marks the root of a Coder checkout or installed copy: the `coder` command reads the .env beside it.
+# Every installer ships it; nothing reads its contents.
