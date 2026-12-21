@@ -563,7 +563,7 @@ try {
         if ($c.VisionBase -lt $c.Base + $c.Span -and $c.Base -lt $c.VisionBase + $c.VisionSpan) {
             throw 'the Vision port range overlaps the SSH port range'
         }
-        foreach ($v in 'VISION_PUBLIC_PORT', 'CODER_VISION_PORT') {
+        foreach ($v in 'VISION_PUBLIC_PORT', 'CODER_VISION_PORT', 'CODER_HOST_OS') {
             if ($c.Pass -contains $v) { throw "$v is derived and must never be in `$script:PassThroughVars" }
         }
 
@@ -660,7 +660,7 @@ try {
         if ($r.Unrecorded) { throw "a record without visionPort reported $($r.Unrecorded)" }
         if ($r.Reused -ne 24999) { throw "the recorded Vision port was not reused: $($r.Reused)" }
         if ($r.Label -ne 24555) { throw "without a state record the container label was not read: $($r.Label)" }
-        foreach ($want in '--label coder.vision.port=24123', '--publish 127.0.0.1:24123:9999', '--env VISION_PUBLIC_PORT=24123') {
+        foreach ($want in '--label coder.vision.port=24123', '--publish 127.0.0.1:24123:9999', '--env VISION_PUBLIC_PORT=24123', '--env CODER_HOST_OS=windows') {
             if ($r.Pairs -notcontains $want) { throw "New-CoderContainer does not pass '$want'" }
         }
         $vm = $r.VisionMount
@@ -1448,6 +1448,37 @@ try {
         } finally {
             Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+
+    Test-Step 'a Windows container created before CODER_HOST_OS gets a recreate hint' {
+        # The image keeps cdh's credentials off the ~/.coder/cdh mount only for a container created
+        # with CODER_HOST_OS=windows, and a container keeps the environment it was created with, so
+        # one created before the flag answers the Harness login with 503 until it is recreated.
+        $m = Get-Module posh-codeWrapper
+        $out = & $m {
+            $r = @{}
+            foreach ($case in 'Old', 'New', 'InspectFailed') {
+                $script:CoderTestEnv = if ($case -eq 'New') { @('PATH=/x', 'CODER_HOST_OS=windows') } else { @('PATH=/x') }
+                $script:CoderTestInspectRc = if ($case -eq 'InspectFailed') { 1 } else { 0 }
+                function script:docker {
+                    if ($args -contains 'inspect') {
+                        Set-Variable -Name LASTEXITCODE -Value $script:CoderTestInspectRc -Scope Global
+                        if ($script:CoderTestInspectRc -eq 0) { $script:CoderTestEnv }
+                    }
+                    else { Set-Variable -Name LASTEXITCODE -Value 3 -Scope Global }
+                }
+                try { $r[$case] = (Show-CoderHarnessUrl -Name n -Port 26123 6>&1 | Out-String) }
+                finally { Remove-Item Function:\docker -ErrorAction SilentlyContinue }
+            }
+            Remove-Variable -Name CoderTestEnv, CoderTestInspectRc -Scope Script -ErrorAction SilentlyContinue
+            $r
+        }
+        $hint = 'was created before CODER_HOST_OS existed'
+        if ($out.Old -notlike "*$hint*") { throw "no recreate hint for a container without CODER_HOST_OS: $($out.Old)" }
+        if ($out.New -like "*$hint*") { throw "a container with CODER_HOST_OS=windows was told to recreate: $($out.New)" }
+        # A failed inspect proves nothing about the container; telling the user to recreate a working
+        # one on a daemon hiccup would cost them the container for nothing.
+        if ($out.InspectFailed -like "*$hint*") { throw "a failed docker inspect produced the recreate hint: $($out.InspectFailed)" }
     }
 
     Test-Step 'the macOS host side holds its contracts' {

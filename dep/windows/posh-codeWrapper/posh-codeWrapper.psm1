@@ -800,6 +800,20 @@ function Get-CoderHarnessWebUrl {
     return $null
 }
 
+function Test-CoderHostOsFlag {
+    <#
+    .SYNOPSIS
+        Whether the container was created with CODER_HOST_OS=windows, which New-CoderContainer
+        passes so the image keeps cdh's credentials off the ~/.coder/cdh mount. A container keeps
+        the environment it was created with, so one created before the flag lacks it.
+    #>
+    param([string]$Name)
+    $envLines = docker inspect $Name --format '{{range .Config.Env}}{{println .}}{{end}}' 2>$null
+    # A failed inspect proves nothing; never tell the user to recreate a container on a hiccup.
+    if ($LASTEXITCODE -ne 0) { return $true }
+    return [bool](@($envLines) -contains 'CODER_HOST_OS=windows')
+}
+
 function Show-CoderHarnessUrl {
     param([string]$Name, $Port)
     if (-not $Port) {
@@ -810,6 +824,9 @@ function Show-CoderHarnessUrl {
     if ($u -eq 'unsupported') { Write-Host "Harness: http://127.0.0.1:$Port (start it in the container with coder-harness-web)" -ForegroundColor Green }
     elseif ($u) { Write-Host "Harness: $u" -ForegroundColor Green }
     else { Write-Host "Harness: http://127.0.0.1:$Port is not running; in the container: coder-harness-web" -ForegroundColor Yellow }
+    if (-not (Test-CoderHostOsFlag -Name $Name)) {
+        Write-Host "Harness: $Name was created before CODER_HOST_OS existed, so its login answers 503; recreate it: coder clean; coder start" -ForegroundColor DarkGray
+    }
 }
 
 function Show-CoderVisionUrl {
@@ -1035,6 +1052,10 @@ function New-CoderContainer {
         '--env', "CODER_WORKDIR=$($Key.Mount)",
         '--env', "VISION_PUBLIC_PORT=$VisionPort",
         '--env', "HARNESS_PUBLIC_PORT=$HarnessPort",
+        # This module only runs on Windows, where Docker Desktop's file sharing ignores file modes
+        # and cdh refuses its credentials file on the ~/.coder/cdh mount; the image moves that one
+        # file to the coder-secrets volume when told. Derived, so never in PassThroughVars.
+        '--env', 'CODER_HOST_OS=windows',
         '--shm-size','1g',
         '--init',
         '--stop-timeout','30',
