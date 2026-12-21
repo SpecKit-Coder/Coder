@@ -227,6 +227,8 @@ There are no symlinks in between; `CODEX_HOME`, `COPILOT_HOME` and `CLAUDE_CONFI
 
 cdh's personal settings live on your machine as well: `~/.coder/cdh` (`%USERPROFILE%\.coder\cdh` on Windows) is mounted at `/home/coder/.config/cdh`, the folder `DSH_HOME` names. One folder is shared by every project and every agent level, and it gets the same ownership and modes at boot as the agent folders. `coder clean`, `killcoder` and `nukecoder` all keep it.
 
+On Windows, Docker Desktop's file sharing ignores file modes, and cdh will not read a credentials file that others could read: the Harness login answered 503. `coder` therefore creates containers with `CODER_HOST_OS=windows` (with docker compose, set it in `.env`), and the image keeps that one file, `.credentials.yaml`, in the `coder-secrets` volume (`/home/coder/.local/share/cdh`) instead of `~/.coder/cdh`; every other cdh file stays in `~/.coder/cdh`. It is still shared by every project and kept by `coder clean`, but `nukecoder` deletes it. A `%USERPROFILE%\.coder\cdh\.credentials.yaml` from before this change is copied there once and is not read afterwards; you can delete it. A container created before this change needs `coder clean; coder start`, and `coder start` says so.
+
 A container created before this mount existed keeps its cdh settings in the `coder-config` volume until `coder clean; coder start`. To carry them over, copy them out first, while the old container still exists: `docker cp <container name>:/home/coder/.config/cdh/. ~/.coder/cdh/`.
 
 ### Where Vision keeps its data
