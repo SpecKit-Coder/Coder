@@ -388,6 +388,17 @@ Test-Step 'state: simultaneous first starts agree on one token and none fails' {
     }
 }
 
+Test-Step 'state: the entry script''s -Rotate replaces the token when no broker runs' {
+    $d = Join-Path ([IO.Path]::GetTempPath()) "coder-broker-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    try {
+        $a = (Initialize-CoderBrokerState -Directory $d).masterToken
+        $out = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File (Join-Path $brokerDir 'coder-browser-broker.ps1') -StateDirectory $d -Rotate 2>&1 | Out-String
+        Assert-Equal 0 $LASTEXITCODE "exit code; output: $out"
+        $b = (Get-Content (Join-Path $d 'broker.json') -Raw | ConvertFrom-Json).masterToken
+        Assert-True ($b -cmatch '^[0-9a-f]{64}$' -and $b -ne $a) "token after rotate: $b"
+    } finally { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Test-Step 'state: runtime fields are recorded without touching the token' {
     $d = Join-Path ([IO.Path]::GetTempPath()) "coder-broker-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
     try {
@@ -572,6 +583,23 @@ if (-not $liveBrowser) {
             Assert-Equal 403 ([int]$page.StatusCode) 'page endpoint of the harness'
         }
 
+        Test-Step 'live: a harness open takes the tokenised URL on that container''s harness port, and nothing else' {
+            $ok = Invoke-Broker -Method POST -Path '/v1/admin/open' -Token $master -Body @{ container = 'coder-a-1'; harness = $true; url = 'http://127.0.0.1:3991/?token=abc' }
+            Assert-Equal 200 $ok.Status "tokenised harness url: $($ok.Raw)"
+            $st = Invoke-Broker -Path '/v1/admin/status' -Token $master
+            $edgePort = ($st.Json.instances | Where-Object key -eq 'hashA').edgePort
+            $deadline = (Get-Date).AddSeconds(5); $seen = $null
+            while (-not $seen -and (Get-Date) -lt $deadline) {
+                $seen = (Invoke-RestMethod "http://127.0.0.1:$edgePort/json/list") | Where-Object id -eq $ok.Json.targetId | Where-Object { $_.url -like 'http://127.0.0.1:3991/*token=abc*' }
+                if (-not $seen) { Start-Sleep -Milliseconds 200 }
+            }
+            Assert-True ([bool]$seen) 'the tab is not on the tokenised harness URL'
+            foreach ($bad in 'http://127.0.0.1:3992/?token=abc', 'https://example.org/', 'http://127.0.0.1:39910/') {
+                $r = Invoke-Broker -Method POST -Path '/v1/admin/open' -Token $master -Body @{ container = 'coder-a-1'; harness = $true; url = $bad }
+                Assert-Equal 400 $r.Status "harness open with $bad"
+            }
+        }
+
         Test-Step 'live: each project gets its own Edge instance' {
             $b = Invoke-Broker -Method POST -Path '/v1/sessions' -Token $tokB -Container 'coder-b-1' -Body @{ url = 'about:blank' }
             Assert-Equal 200 $b.Status "B open: $($b.Raw)"
@@ -615,6 +643,12 @@ if (-not $liveBrowser) {
             $pages = Invoke-RestMethod "http://127.0.0.1:$edgePort/json/list"
             foreach ($t in $aTabs) { Assert-True (-not ($pages | Where-Object id -eq $t.targetId)) "tab $($t.targetId) still open" }
             Assert-True ([bool]($pages | Where-Object { $_.url -like 'http://127.0.0.1:3991/*' })) 'harness tab was closed'
+        }
+
+        Test-Step 'live: -Rotate is refused while the broker runs, and leaves the token alone' {
+            $out = & $pwshExe -NoProfile -NonInteractive -File $entry -StateDirectory $stateDir -Rotate 2>&1 | Out-String
+            Assert-Equal 3 $LASTEXITCODE "exit code; output: $out"
+            Assert-Equal $master (Get-Content (Join-Path $stateDir 'broker.json') -Raw | ConvertFrom-Json).masterToken 'token'
         }
 
         Test-Step 'live: shutdown closes the broker and the Edge instances it started' {

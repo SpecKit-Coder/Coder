@@ -875,7 +875,17 @@ namespace CoderBroker
                 var inst = InstanceFor(c);
                 bool harness = (bool?)body["harness"] == true;
                 if (harness && c.HarnessPort <= 0) throw new BrokerError(404, "no-harness", name + " has no coder.harness.port label");
-                string url = harness ? "http://127.0.0.1:" + c.HarnessPort + "/" : ((string)body["url"] ?? "about:blank");
+                string url = (string)body["url"];
+                if (harness)
+                {
+                    // The wrapper passes the URL cdh web printed, which carries its access token. It must be
+                    // this container's harness and nothing else: the tab is tagged as the harness.
+                    string root = "http://127.0.0.1:" + c.HarnessPort + "/", alt = "http://localhost:" + c.HarnessPort + "/";
+                    if (url == null) url = root;
+                    else if (!url.StartsWith(root, StringComparison.OrdinalIgnoreCase) && !url.StartsWith(alt, StringComparison.OrdinalIgnoreCase))
+                        throw new BrokerError(400, "not-harness", "a harness URL must start with " + root);
+                }
+                else if (url == null) url = "about:blank";
                 string id = inst.CreateTarget(url);
                 var r = new JsonObject { ["targetId"] = id };
                 if (harness) c.HarnessTargets.TryAdd(id, 0);

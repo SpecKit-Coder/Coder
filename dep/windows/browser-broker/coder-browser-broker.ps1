@@ -16,8 +16,11 @@
     a child of this shell and outlives the terminal's job object, then waits
     until it answers /health.
 
-    Exit codes: 0 stopped normally or detached and healthy; 2 failed to start;
-    3 another broker already owns this state folder.
+    -Rotate writes a new master token and exits. It is refused while a broker
+    runs on the folder, which would go on accepting the old one: stop it first.
+
+    Exit codes: 0 stopped normally, detached and healthy, or rotated; 2 failed
+    to start; 3 another broker already owns this state folder.
 #>
 [CmdletBinding()]
 param(
@@ -27,7 +30,8 @@ param(
     [string]$Docker,
     [int]$CleanupSeconds = 60,
     [switch]$Detach,
-    [int]$DetachTimeoutSeconds = 30
+    [int]$DetachTimeoutSeconds = 30,
+    [switch]$Rotate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,6 +83,14 @@ $mutex = [Threading.Mutex]::new($false, (Get-CoderBrokerMutexName -Directory $St
 $owned = $false
 try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
 if (-not $owned) { Write-Output "another broker already uses $StateDirectory"; exit 3 }
+
+if ($Rotate) {
+    try {
+        $null = Initialize-CoderBrokerState -Directory $StateDirectory -Rotate
+        Write-Output "new master token written to $(Join-Path $StateDirectory 'broker.json')"
+        exit 0
+    } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
+}
 
 try {
     Import-CoderBrokerCore

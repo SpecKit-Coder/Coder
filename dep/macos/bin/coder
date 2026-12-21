@@ -67,6 +67,7 @@ PASS_THROUGH_VARS=(
     COPILOT_GITHUB_TOKEN COPILOT_MODEL
     GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL
     VISION_DEMO_WORKSPACE
+    CODER_BROWSER
 )
 
 # posh-codeWrapper.psm1: $script:SecretVarPattern. Matched against the NAME;
@@ -116,7 +117,7 @@ HARNESS_MOUNT='cdh:/home/coder/.config/cdh'
 
 # posh-codeWrapper.psm1: Invoke-Coder's ValidateSet. '' is the bare `coder`.
 COMMANDS=('' ssh start up stop restart pull rebuild status list exec pwsh
-          logs forward url vision doctor clean)
+          logs forward url vision browser broker doctor clean)
 
 # ---------------------------------------------------------------- paths --
 # posh-codeWrapper.psm1: $script:StateDir, which is %LOCALAPPDATA%\Coder there.
@@ -1498,6 +1499,7 @@ usage_coder() {
     forward <port>     add a port forward from another terminal
     url                reprint the last auth URL
     vision             open this folder's Vision in the host browser
+    browser | broker   Windows hosts only: the host Edge window agents drive
     doctor             in-container self-test
     pull [--tag T]     fetch the published image, or tag T of it; coder pulls
                        it on first start anyway
@@ -1588,6 +1590,11 @@ coder_main() {
     # bash builtin, AGENTS.md has the story - but typing it should not fail.
     if [ "$cmd" = help ]; then usage_coder; return 0; fi
     is_command "$cmd" || die "unknown command '$cmd' (see coder --help)"
+    # The host browser broker drives Edge on a Windows host (posh-codeWrapper). Accepted here
+    # so the command set matches the psm1's, and refused with the reason.
+    case "$cmd" in
+        browser|broker) die "coder $cmd: the host browser broker runs on Windows hosts only; agents here use the container's headless Chromium" ;;
+    esac
 
     case "$cmd" in
         exec|pwsh)

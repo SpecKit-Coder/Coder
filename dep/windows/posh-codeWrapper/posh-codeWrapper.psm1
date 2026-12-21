@@ -127,7 +127,11 @@ $script:PassThroughVars = @(
     # See docs/tool-antigravity.md in Coder-Build.
     'GEMINI_API_KEY','GOOGLE_GEMINI_BASE_URL',
     # Vision's demo switch: `unrecognized` opens the Initiate page on the seeded sources.
-    'VISION_DEMO_WORKSPACE'
+    'VISION_DEMO_WORKSPACE',
+    # auto|host|local: whether agents drive the host's Edge through the browser broker
+    # (Get-CoderBrowserMode). CODER_BROWSER_PROFILE is NOT here: it is the mode of the one
+    # broker on the host, and nothing in a container reads it.
+    'CODER_BROWSER'
 )
 
 # Matched against the NAME. Values behind these are never echoed, not even in a
@@ -824,6 +828,7 @@ function Show-CoderHarnessUrl {
     if ($u -eq 'unsupported') { Write-Host "Harness: http://127.0.0.1:$Port (start it in the container with coder-harness-web)" -ForegroundColor Green }
     elseif ($u) { Write-Host "Harness: $u" -ForegroundColor Green }
     else { Write-Host "Harness: http://127.0.0.1:$Port is not running; in the container: coder-harness-web" -ForegroundColor Yellow }
+    if ($IsWindows) { Write-Host '  coder browser  opens it in the debuggable Edge window' -ForegroundColor DarkGray }
     if (-not (Test-CoderHostOsFlag -Name $Name)) {
         Write-Host "Harness: $Name was created before CODER_HOST_OS existed, so its login answers 503; recreate it: coder clean; coder start" -ForegroundColor DarkGray
     }
@@ -834,6 +839,276 @@ function Show-CoderVisionUrl {
     if ($Port) { Write-Host "Vision: http://localhost:$Port" -ForegroundColor Green; return }
     Write-Warning "$Name was created before Vision was published, so it has no Vision port."
     Write-Host '  A container keeps the ports it was created with. To recreate it: coder clean; coder start' -ForegroundColor DarkGray
+}
+
+# ---------------------------------------------------------- browser broker --
+# Agents in a container drive a real, visible Edge on this host - the one the
+# user signs in to with their CAC - through the broker in
+# dep/windows/browser-broker (installed beside the module as browser-broker/).
+# One broker per user. This module starts it, hands each container its own
+# token in /run/coder/broker.json, and answers `coder browser` and
+# `coder broker`. Windows only: elsewhere CODER_BROWSER=auto means the
+# container's own headless Chromium.
+#
+# The broker's C# core is never loaded into this session: the wrapper starts
+# the broker by running its script, and derives tokens with a plain HMAC that
+# dep/scripts/test.ps1 checks against the broker's own.
+$script:BrokerStateDir   = Join-Path $script:StateDir 'browser'
+$script:BrokerPort       = 19220
+# Set only by the checks, to a stub; the broker otherwise finds docker on PATH.
+$script:BrokerDockerPath = $null
+$script:BrokerRunKey     = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$script:BrokerRunValue   = 'CoderBrowserBroker'
+$script:BrokerHttp       = $null
+
+function Get-CoderBrokerScript {
+    # Installed: beside the module. Checkout: dep/windows/browser-broker, a sibling of the module folder.
+    foreach ($dir in (Join-Path $PSScriptRoot 'browser-broker'), (Join-Path (Split-Path $PSScriptRoot -Parent) 'browser-broker')) {
+        $f = Join-Path $dir 'coder-browser-broker.ps1'
+        if (Test-Path -LiteralPath $f) { return $f }
+    }
+    $null
+}
+
+function Get-CoderBrowserMode {
+    # CODER_BROWSER: auto (the host broker when there is one, else headless Chromium in the
+    # container), host (the host broker or a clear failure), local (never the host broker).
+    param($DotEnv)
+    $v = Get-CoderSetting -DotEnv $DotEnv -Name 'CODER_BROWSER'
+    if (-not $v) { return 'auto' }
+    $v = $v.ToLowerInvariant()
+    if ($v -notin 'auto', 'host', 'local') { throw "CODER_BROWSER must be auto, host or local (got '$v')" }
+    $v
+}
+
+function Get-CoderBrowserProfile {
+    # CODER_BROWSER_PROFILE: project (one Edge window and profile per project) or shared (one
+    # for every project). A host setting: it is the mode the one broker runs in, so a change
+    # takes effect at the next broker start (coder broker stop, then coder).
+    param($DotEnv)
+    $v = Get-CoderSetting -DotEnv $DotEnv -Name 'CODER_BROWSER_PROFILE'
+    if (-not $v) { return 'project' }
+    $v = $v.ToLowerInvariant()
+    if ($v -notin 'project', 'shared') { throw "CODER_BROWSER_PROFILE must be project or shared (got '$v')" }
+    $v
+}
+
+function Get-CoderBrokerToken {
+    # HMAC-SHA256(master, "container:<name>"), lowercase hex: the broker's Tokens.ForContainer.
+    param([string]$Master, [string]$Container)
+    $h = [Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($Master))
+    try { [Convert]::ToHexString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes("container:$Container"))).ToLowerInvariant() }
+    finally { $h.Dispose() }
+}
+
+function Get-CoderBrokerState {
+    # broker.json, or $null. The broker replaces it by rename, so a read never sees half a file.
+    $f = Join-Path $script:BrokerStateDir 'broker.json'
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    try { Get-Content -LiteralPath $f -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+}
+
+function Invoke-CoderBrokerApi {
+    # One request to the broker with the master token. HttpClient rather than Invoke-RestMethod,
+    # whose whole-second -TimeoutSec is too coarse for the 500 ms the health check allows.
+    param($State, [string]$Method = 'GET', [string]$Path, $Body, [int]$TimeoutMs = 10000, [switch]$Anonymous)
+    if (-not $script:BrokerHttp) {
+        $script:BrokerHttp = [Net.Http.HttpClient]::new()
+        $script:BrokerHttp.Timeout = [Threading.Timeout]::InfiniteTimeSpan
+    }
+    $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method), "http://127.0.0.1:$($State.port)$Path")
+    if (-not $Anonymous) { $null = $req.Headers.TryAddWithoutValidation('Authorization', "Bearer $($State.masterToken)") }
+    if ($null -ne $Body) { $req.Content = [Net.Http.StringContent]::new(($Body | ConvertTo-Json -Compress), [Text.Encoding]::UTF8, 'application/json') }
+    $cts = [Threading.CancellationTokenSource]::new($TimeoutMs)
+    try {
+        $resp = $script:BrokerHttp.SendAsync($req, $cts.Token).GetAwaiter().GetResult()
+        $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $json = try { $text | ConvertFrom-Json } catch { $null }
+        [pscustomobject]@{ Status = [int]$resp.StatusCode; Json = $json }
+    } finally { $cts.Dispose(); $req.Dispose() }
+}
+
+function Get-CoderBrokerHealth {
+    # The /health answer of the broker broker.json names, or $null when nothing answers in time.
+    param($State, [int]$TimeoutMs = 500)
+    if (-not $State -or -not $State.port) { return $null }
+    try {
+        $r = Invoke-CoderBrokerApi -State $State -Path '/health' -TimeoutMs $TimeoutMs -Anonymous
+        if ($r.Status -eq 200) { $r.Json }
+    } catch { $null }
+}
+
+function Get-CoderBrokerProblem {
+    # Why a running broker cannot open Edge (policy, no browser), or $null.
+    param($Health)
+    if (-not $Health -or $Health.ok) { return $null }
+    $reason = $Health.PSObject.Properties['reason']; $detail = $Health.PSObject.Properties['detail']
+    $text = if ($reason) { "$($reason.Value)" } else { 'unknown' }
+    if ($detail -and $detail.Value) { $text += " ($($detail.Value))" }
+    $text
+}
+
+function Start-CoderBrowserBroker {
+    <#
+    .SYNOPSIS
+        Returns the running broker, starting it first when nothing answers.
+    .DESCRIPTION
+        The broker is started by its own script with -Detach, which creates it through
+        Win32_Process.Create: terminal hosts run their shells in a job object, and a
+        Start-Process child would die with the terminal. Started says whether this call
+        started it, which is when every running container needs its token again.
+    #>
+    param($DotEnv)
+    if (-not $IsWindows) { throw 'the host browser broker runs on Windows hosts only' }
+    $s = Get-CoderBrokerState
+    $h = Get-CoderBrokerHealth -State $s
+    if ($h) { return [pscustomobject]@{ Started = $false; State = $s; Health = $h } }
+
+    $entry = Get-CoderBrokerScript
+    if (-not $entry) { throw 'its script is missing; reinstall with install-windows.ps1' }
+    $argv = @('-NoProfile', '-NonInteractive', '-File', $entry, '-StateDirectory', $script:BrokerStateDir,
+              '-Port', $script:BrokerPort, '-Mode', (Get-CoderBrowserProfile -DotEnv $DotEnv), '-Detach')
+    if ($script:BrokerDockerPath) { $argv += @('-Docker', $script:BrokerDockerPath) }
+    $out = & (Join-Path $PSHOME 'pwsh.exe') @argv 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "it did not start: $((@($out) | ForEach-Object { "$_" }) -join ' ')" }
+    $s = Get-CoderBrokerState
+    $h = Get-CoderBrokerHealth -State $s -TimeoutMs 2000
+    if (-not $h) { throw "it started but does not answer on 127.0.0.1:$(if ($s) { $s.port })" }
+    [pscustomobject]@{ Started = $true; State = $s; Health = $h }
+}
+
+function Sync-CoderBrokerToken {
+    <#
+    .SYNOPSIS
+        Writes /run/coder/broker.json into one container: the broker's URL and that
+        container's own token. Through stdin, never argv, so the token is in no process
+        list and no `docker inspect`. Replaced by rename, readable by coder alone.
+    #>
+    param([string]$Name, $State)
+    $json = [ordered]@{
+        url       = "http://host.docker.internal:$($State.port)"
+        container = $Name
+        token     = Get-CoderBrokerToken -Master $State.masterToken -Container $Name
+        version   = 1
+    } | ConvertTo-Json -Compress
+    $json | docker exec -i -u coder $Name sh -c 'umask 077; mkdir -p /run/coder && cat > /run/coder/broker.json.tmp && mv /run/coder/broker.json.tmp /run/coder/broker.json' 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "could not write /run/coder/broker.json in $Name" }
+}
+
+function Get-CoderRunningContainerName {
+    @(docker ps --filter 'label=coder.managed=1' --filter 'status=running' --format '{{.Names}}' 2>$null | Where-Object { $_ })
+}
+
+function Sync-CoderBrokerTokenAll {
+    # Every running coder container, plus any named: after a broker start or a rotate.
+    param($State, [string[]]$Also = @())
+    foreach ($n in @(@(Get-CoderRunningContainerName) + $Also | Where-Object { $_ } | Select-Object -Unique)) {
+        try { Sync-CoderBrokerToken -Name $n -State $State }
+        catch { Write-Host "  browser broker: $($_.Exception.Message)" -ForegroundColor DarkGray }
+    }
+}
+
+function Connect-CoderBrowserBroker {
+    <#
+    .SYNOPSIS
+        The `coder start` hook: makes sure the broker runs and that this container holds
+        its token. Never fatal - the container works without it, with headless Chromium.
+    #>
+    param([string]$Name, $DotEnv)
+    try {
+        if ((Get-CoderBrowserMode -DotEnv $DotEnv) -eq 'local' -or -not $IsWindows) { return }
+        $b = Start-CoderBrowserBroker -DotEnv $DotEnv
+        if ($b.Started) {
+            Sync-CoderBrokerTokenAll -State $b.State -Also $Name
+            Write-Host "browser broker started on 127.0.0.1:$($b.State.port)" -ForegroundColor DarkGray
+        } else {
+            Sync-CoderBrokerToken -Name $Name -State $b.State
+        }
+        $problem = Get-CoderBrokerProblem $b.Health
+        if ($problem) { Write-Host "browser broker cannot open Edge: $problem; agents will use local headless Chromium" -ForegroundColor DarkGray }
+    } catch {
+        Write-Host "browser broker unavailable: $($_.Exception.Message); agents will use local headless Chromium" -ForegroundColor DarkGray
+    }
+}
+
+function Remove-CoderBrokerContainer {
+    # Teardown: the broker closes the containers' agent tabs and forgets them. Only when a
+    # broker answers within 500 ms; it notices a stopped container within a minute anyway.
+    param([string[]]$Name)
+    if (-not $IsWindows -or -not $Name) { return }
+    $s = Get-CoderBrokerState
+    if (-not (Get-CoderBrokerHealth -State $s)) { return }
+    foreach ($n in $Name) {
+        try { $null = Invoke-CoderBrokerApi -State $s -Method DELETE -Path "/v1/admin/containers/$n" -TimeoutMs 500 } catch { }
+    }
+}
+
+function Stop-CoderBrowserBroker {
+    # Asks the broker to shut down (it closes the Edge windows it started) and waits for it to exit.
+    $s = Get-CoderBrokerState
+    if (-not (Get-CoderBrokerHealth -State $s)) { return $false }
+    $null = Invoke-CoderBrokerApi -State $s -Method POST -Path '/v1/admin/shutdown' -TimeoutMs 5000
+    $deadline = (Get-Date).AddSeconds(20)
+    while ($s.pid -and (Get-Process -Id $s.pid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    $true
+}
+
+function Invoke-CoderBroker {
+    # `coder broker <verb>`.
+    param([string[]]$Words)
+    $usage = 'usage: coder broker status|stop|start|rotate|autostart on|off'
+    $w = @($Words | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() })
+    $verb = if ($w.Count) { $w[0] } else { 'status' }
+    if (-not $IsWindows -and $verb -ne 'status') { throw 'the host browser broker runs on Windows hosts only' }
+    switch ($verb) {
+        'status' {
+            $s = Get-CoderBrokerState
+            $h = Get-CoderBrokerHealth -State $s
+            if (-not $h) {
+                return [pscustomobject]@{ PSTypeName = 'Coder.BrokerStatus'; Running = $false; Port = $null; Pid = $null; Mode = $null; Problem = $null; Instances = @(); Containers = @() }
+            }
+            $st = (Invoke-CoderBrokerApi -State $s -Path '/v1/admin/status').Json
+            [pscustomobject]@{
+                PSTypeName = 'Coder.BrokerStatus'; Running = $true; Port = $s.port; Pid = $s.pid; Mode = $st.mode
+                Problem = Get-CoderBrokerProblem $h; Instances = @($st.instances); Containers = @($st.containers)
+            }
+        }
+        'start' {
+            $b = Start-CoderBrowserBroker -DotEnv (Get-CoderDotEnv)
+            if ($b.Started) { Sync-CoderBrokerTokenAll -State $b.State }
+            Write-Host "browser broker $(if ($b.Started) { 'started' } else { 'already running' }) on 127.0.0.1:$($b.State.port)" -ForegroundColor Green
+        }
+        'stop' {
+            if (Stop-CoderBrowserBroker) { Write-Host 'browser broker stopped' -ForegroundColor Green }
+            else { Write-Host 'browser broker is not running' -ForegroundColor DarkGray }
+        }
+        'rotate' {
+            # The old token stays valid until the broker restarts, so: stop, rotate, start, re-sync.
+            $null = Stop-CoderBrowserBroker
+            $entry = Get-CoderBrokerScript
+            if (-not $entry) { throw 'the broker script is missing; reinstall with install-windows.ps1' }
+            $out = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -File $entry -StateDirectory $script:BrokerStateDir -Rotate 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "could not rotate the broker token: $((@($out) | ForEach-Object { "$_" }) -join ' ')" }
+            $b = Start-CoderBrowserBroker -DotEnv (Get-CoderDotEnv)
+            Sync-CoderBrokerTokenAll -State $b.State
+            Write-Host "new broker token; running containers have it, stopped ones get it at their next coder start" -ForegroundColor Green
+        }
+        'autostart' {
+            $how = if ($w.Count -gt 1) { $w[1] } else { '' }
+            if ($how -eq 'on') {
+                # Through the module, not a path into it: the versioned module folder moves on every install.
+                $cmd = "`"$(Join-Path $PSHOME 'pwsh.exe')`" -NoProfile -NonInteractive -WindowStyle Hidden -Command " +
+                       "`"`$env:CODER_NO_SPLASH='1'; Import-Module posh-codeWrapper; Invoke-Coder broker start`""
+                if (-not (Test-Path $script:BrokerRunKey)) { $null = New-Item -Path $script:BrokerRunKey -Force }
+                Set-ItemProperty -Path $script:BrokerRunKey -Name $script:BrokerRunValue -Value $cmd
+                Write-Host 'the browser broker now starts when you sign in to Windows' -ForegroundColor Green
+            } elseif ($how -eq 'off') {
+                Remove-ItemProperty -Path $script:BrokerRunKey -Name $script:BrokerRunValue -ErrorAction SilentlyContinue
+                Write-Host 'the browser broker no longer starts at sign-in' -ForegroundColor Green
+            } else { throw $usage }
+        }
+        default { throw $usage }
+    }
 }
 
 # --------------------------------------------------------------------- ssh --
@@ -1308,6 +1583,8 @@ function Invoke-Coder {
         forward        add a port forward from another terminal
         url            reprint the last auth URL
         vision         open this folder's Vision in the host browser
+        browser [url]  open the Harness, or url, in this project's Edge window, the one agents drive
+        broker         the host browser broker: status|stop|start|rotate|autostart on|off
         doctor         in-container self-test
         pull           pull the published image (-Tag for another tag)
         rebuild        alias of pull; images are built by Coder-Build
@@ -1343,7 +1620,7 @@ function Invoke-Coder {
     param(
         [Parameter(Position=0)]
         [ValidateSet('','ssh','start','up','stop','restart','pull','rebuild','status','list',
-                     'exec','pwsh','logs','forward','url','vision','doctor','clean')]
+                     'exec','pwsh','logs','forward','url','vision','browser','broker','doctor','clean')]
         [string]$Command = 'ssh',
         [Parameter(Position=1, ValueFromRemainingArguments=$true)][string[]]$Rest,
         [string]$Path = $PWD.Path,
@@ -1418,6 +1695,7 @@ function Invoke-Coder {
 
             Wait-CoderHealthy -Name $key.Name -DotEnv $dotenv | Out-Null
             $watch = Start-CoderAuthWatch -Name $key.Name -Port $port
+            Connect-CoderBrowserBroker -Name $key.Name -DotEnv $dotenv
 
             if ($Command -in @('start','up')) {
                 Write-Host "$($key.Name) running on 127.0.0.1:$port -> $($key.Mount)" -ForegroundColor Green
@@ -1459,6 +1737,35 @@ function Invoke-Coder {
             if ($visionPort) { Start-Process "http://localhost:$visionPort" }
         }
 
+        'browser' {
+            switch (Get-CoderStatus $key.Name) {
+                'running' { }
+                'absent'  { throw "No coder container registered for $($key.Path). Run 'coder start' first." }
+                default   { throw 'Start the container first: coder start' }
+            }
+            $b = Start-CoderBrowserBroker -DotEnv (Get-CoderDotEnv)
+            $problem = Get-CoderBrokerProblem $b.Health
+            if ($problem) { throw "the browser broker cannot open Edge: $problem" }
+            Sync-CoderBrokerToken -Name $key.Name -State $b.State
+            $words = @($Rest | Where-Object { $_ })
+            $body = if ($words.Count) { @{ container = $key.Name; url = "$($words[0])" } }
+                    else {
+                        # The URL cdh web printed carries its access token; the bare port is a login page.
+                        $u = Get-CoderHarnessWebUrl -Name $key.Name -Tries 6
+                        $hb = @{ container = $key.Name; harness = $true }
+                        if ($u -and $u -ne 'unsupported') { $hb.url = $u }
+                        $hb
+                    }
+            $r = Invoke-CoderBrokerApi -State $b.State -Method POST -Path '/v1/admin/open' -Body $body -TimeoutMs 30000
+            if ($r.Status -ne 200) {
+                $why = if ($r.Json -and $r.Json.PSObject.Properties['message']) { $r.Json.message } else { "HTTP $($r.Status)" }
+                throw "the browser broker could not open the tab: $why"
+            }
+            Write-Host "opened $(if ($words.Count) { $words[0] } else { 'the Harness' }) in the Edge window for $($key.Name)" -ForegroundColor Green
+        }
+
+        'broker' { Invoke-CoderBroker -Words $Rest }
+
         'exec' {
             docker exec @(Get-CoderExecFlags) -u coder -w $key.Mount $key.Name bash -lc ($Rest -join ' ')
         }
@@ -1477,6 +1784,7 @@ function Invoke-Coder {
         'stop'   {
             docker stop $key.Name | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "docker stop failed ($LASTEXITCODE)" }
+            Remove-CoderBrokerContainer -Name $key.Name
             Write-Host "stopped $($key.Name)"
         }
 
@@ -1554,6 +1862,7 @@ function Invoke-Coder {
         'clean' {
             docker stop $key.Name 2>$null | Out-Null
             docker container remove --force $key.Name 2>$null | Out-Null
+            Remove-CoderBrokerContainer -Name $key.Name
             $state = Get-CoderState
             $state.projects.PSObject.Properties.Remove($key.Hash)
             Save-CoderState $state
@@ -1723,6 +2032,7 @@ function Stop-Coder {
     })
 
     if (-not $WhatIfPreference) {
+        Remove-CoderBrokerContainer -Name @($results | Where-Object { $_.Action -in @('stopped', 'removed') } | ForEach-Object Container)
         foreach ($j in @(Get-Job -ErrorAction SilentlyContinue |
                          Where-Object { $_.Name -like 'coder-authwatch-*' })) {
             Stop-Job   $j -ErrorAction SilentlyContinue
