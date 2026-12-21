@@ -22,6 +22,8 @@ services:
       CODER_HOST_GID: "${CODER_HOST_GID:-}"
       VISION_PUBLIC_PORT: "${CODER_VISION_PORT:-24022}"
       HARNESS_PUBLIC_PORT: "${CODER_HARNESS_PORT:-26022}"
+      # Windows hosts: set CODER_HOST_OS=windows in .env (cdh credentials; see README).
+      CODER_HOST_OS: "${CODER_HOST_OS:-}"
       CODER_POSH_THEME: "${CODER_POSH_THEME:-}"
       CODER_LLM_NAMES: "${CODER_LLM_NAMES:-}"
       CODER_LLM_URLS: "${CODER_LLM_URLS:-}"

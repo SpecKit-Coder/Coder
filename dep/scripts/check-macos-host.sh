@@ -364,6 +364,18 @@ want='--label coder.vision.port=24123
 --env VISION_PUBLIC_PORT=24123'
 [ "$got" = "$want" ] || bad "new_container's Vision arguments: $(echo $got)"
 
+# Only the Windows wrapper tells the image it runs on a Windows host (CODER_HOST_OS, which
+# moves cdh's credentials off the host mount); this driver must never pass it.
+check
+got="$(env -i HOME="$tmp/vision-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
+    source "$0"
+    docker() { printf "%s\n" "$@" > "$HOME/run.argv"; }
+    KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
+    DOTENV_LINES=CODER_AGENT_HARNESS=1
+    new_container 22000 key 0 24123 26123
+    grep -c CODER_HOST_OS "$HOME/run.argv"' "$driver" 2>&1)"
+[ "$got" = 0 ] || bad "new_container passes CODER_HOST_OS; only the Windows wrapper may ($got)"
+
 # State: visionPort is field 7 of state.tsv, so a six-field line written before
 # it existed still parses. A Vision port walks past one another project has
 # recorded, a recorded one is reused, and without a record the container's
