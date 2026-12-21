@@ -465,6 +465,52 @@ got="$(cd "$lhome/proj" && env -i HOME="$lhome" PATH=/usr/bin:/bin /bin/bash -c 
 [ "$got" = 'kept
 kept' ] || bad "clean and nukecoder should leave ~/.coder alone, got: $(echo $got)"
 
+# The sign-in watcher. pa/pac sign-in redirects to a random loopback port in
+# the container and auth_watch_loop forwards it. It used to give up after 900
+# polls (~15 minutes), so a sign-in later in a session redirected to a port
+# nothing on the host listened on. docker serves the port file from a plan of
+# "poll:port" pairs and fails from poll GONE on, as it does once the container
+# stops; ssh is logged, and either dies at once or stays up a while. sleep is
+# a no-op, so a thousand polls take a moment. The state dir is made first, as
+# start_auth_watch does: the tunnel's stderr goes to a log inside it.
+aw_run() { # gone plan dead|live
+    local d="$tmp/aw"
+    rm -rf "$d"; mkdir -p "$d"
+    env -i HOME="$d" PATH="$BASE_PATH" GONE="$1" PLAN="$2" TUNNEL="$3" "$BASH_BIN" -c '
+        source "$0"
+        sleep() { :; }
+        docker() {
+            case "$*" in
+                *"rm -f /run/coder/authport"*) return 0 ;;
+            esac
+            n=0; [ -f "$HOME/polls" ] && read -r n < "$HOME/polls"; n=$((n + 1)); echo "$n" > "$HOME/polls"
+            # A safety net, so a loop that never ends fails this check instead of hanging it.
+            [ "$n" -gt $((GONE + 200)) ] && kill "$$"
+            [ "$n" -ge "$GONE" ] && return 1
+            for e in $PLAN; do
+                if [ "${e%%:*}" = "$n" ]; then command sleep 0.3; printf "%s\n" "${e#*:}"; fi
+            done
+            return 0
+        }
+        ssh() { printf "%s\n" "$*" >> "$HOME/ssh.log"; [ "$TUNNEL" = live ] && command sleep 3; return 0; }
+        ensure_state_dir
+        auth_watch_loop coder-test 22001' "$driver" 2>/dev/null
+}
+check
+aw_run 1000 '950:36635' dead || bad "auth_watch_loop did not stop on its own after its container went away"
+got="$(grep -c -- '-L 36635:localhost:36635' "$tmp/aw/ssh.log" 2>/dev/null)"
+[ "$got" = 1 ] || bad "a sign-in at poll 950 (past the old 15-minute limit) was forwarded '${got:-0}' time(s), expected 1"
+got="$(cat "$tmp/aw/polls" 2>/dev/null)"
+[ "${got:-0}" -lt 1100 ] || bad "auth_watch_loop polled $got times after its container went away"
+check
+aw_run 20 '2:40001 5:40001' dead
+got="$(grep -c -- '-L 40001:localhost:40001' "$tmp/aw/ssh.log" 2>/dev/null)"
+[ "$got" = 2 ] || bad "a port reported again after its tunnel died was forwarded '${got:-0}' time(s), expected 2"
+check
+aw_run 20 '2:40002 5:40002' live
+got="$(grep -c -- '-L 40002:localhost:40002' "$tmp/aw/ssh.log" 2>/dev/null)"
+[ "$got" = 1 ] || bad "a port reported again while its tunnel is alive was forwarded '${got:-0}' time(s), expected 1"
+
 # ------------------------------------------------- the image and coder pull ---
 # IMAGE is <CODER_IMAGE>:<CODER_IMAGE_TAG>: the defaults until the .env is read,
 # then the .env over the session, an EMPTY .env value falling through to the

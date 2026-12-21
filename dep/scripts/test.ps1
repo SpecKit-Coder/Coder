@@ -1481,6 +1481,61 @@ try {
         if ($out.InspectFailed -like "*$hint*") { throw "a failed docker inspect produced the recreate hint: $($out.InspectFailed)" }
     }
 
+    Test-Step 'the sign-in watcher lasts as long as the container and re-forwards a dead tunnel' {
+        # pa/pac sign-in redirects to a random loopback port inside the container; the watcher
+        # forwards it. It used to give up after 900 polls (~15 minutes), so a sign-in later in a
+        # session redirected to a port nothing on the host was listening on. The loop runs here
+        # synchronously, with docker and Start-Process replaced and no sleep between polls.
+        $m = Get-Module posh-codeWrapper
+        $out = & $m {
+            $run = {
+                param([int]$Gone, [hashtable]$Plan, [bool]$TunnelDies)
+                $script:AwPolls = 0; $script:AwForwards = @(); $script:AwGone = $Gone
+                $script:AwPlan = $Plan; $script:AwTunnelDies = $TunnelDies
+                function script:docker {
+                    if ("$args" -like '*rm -f /run/coder/authport*') {
+                        Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global; return
+                    }
+                    $script:AwPolls++
+                    # A safety net, so a loop that never ends fails this step instead of hanging it.
+                    if ($script:AwPolls -gt $script:AwGone + 200) { throw 'the watcher did not stop after its container went away' }
+                    if ($script:AwPolls -ge $script:AwGone) { Set-Variable -Name LASTEXITCODE -Value 1 -Scope Global; return }
+                    Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
+                    if ($script:AwPlan.ContainsKey($script:AwPolls)) { "$($script:AwPlan[$script:AwPolls])`n" }
+                }
+                function script:Start-Process {
+                    param([switch]$PassThru, $FilePath, $WindowStyle, [object[]]$ArgumentList)
+                    $script:AwForwards += ($ArgumentList -join ' ')
+                    [pscustomobject]@{ HasExited = $script:AwTunnelDies }
+                }
+                try {
+                    & $script:AuthWatchLoop -Name n -Port 22001 -Ssh ssh -Key k -KnownHosts kh -IntervalMs 0
+                    [pscustomobject]@{ Polls = $script:AwPolls; Forwards = $script:AwForwards }
+                } finally {
+                    Remove-Item Function:\docker, Function:\Start-Process -ErrorAction SilentlyContinue
+                }
+            }
+            if (-not $script:AuthWatchLoop) { throw 'the module has no $script:AuthWatchLoop' }
+            [pscustomobject]@{
+                Late = & $run 1000 @{ 950 = 36635 } $true
+                Dead = & $run 20 @{ 2 = 40001; 5 = 40001 } $true
+                Live = & $run 20 @{ 2 = 40002; 5 = 40002 } $false
+            }
+            Remove-Variable -Name AwPolls, AwForwards, AwGone, AwPlan, AwTunnelDies -Scope Script -ErrorAction SilentlyContinue
+        }
+        $late = @($out.Late.Forwards)
+        if ($late.Count -ne 1 -or $late[0] -notlike '*36635:localhost:36635*') {
+            throw "a sign-in at poll 950 (past the old 15-minute limit) was forwarded $($late.Count) time(s): $($late -join ' | ')"
+        }
+        if ($out.Late.Polls -ge 1100) { throw "the watcher polled $($out.Late.Polls) times after its container went away" }
+        if (@($out.Dead.Forwards).Count -ne 2) {
+            throw "a port reported again after its tunnel died was forwarded $(@($out.Dead.Forwards).Count) time(s), expected 2"
+        }
+        if (@($out.Live.Forwards).Count -ne 1) {
+            throw "a port reported again while its tunnel is alive was forwarded $(@($out.Live.Forwards).Count) time(s), expected 1"
+        }
+    }
+
     Test-Step 'the macOS host side holds its contracts' {
         # dep/macos/bin/coder is a bash PORT of this module, so the lists the
         # two must agree on - PassThroughVars, SharedVolumes, the command set -
