@@ -563,7 +563,7 @@ try {
         if ($c.VisionBase -lt $c.Base + $c.Span -and $c.Base -lt $c.VisionBase + $c.VisionSpan) {
             throw 'the Vision port range overlaps the SSH port range'
         }
-        foreach ($v in 'VISION_PUBLIC_PORT', 'CODER_VISION_PORT') {
+        foreach ($v in 'VISION_PUBLIC_PORT', 'CODER_VISION_PORT', 'CODER_HOST_OS') {
             if ($c.Pass -contains $v) { throw "$v is derived and must never be in `$script:PassThroughVars" }
         }
 
@@ -660,7 +660,7 @@ try {
         if ($r.Unrecorded) { throw "a record without visionPort reported $($r.Unrecorded)" }
         if ($r.Reused -ne 24999) { throw "the recorded Vision port was not reused: $($r.Reused)" }
         if ($r.Label -ne 24555) { throw "without a state record the container label was not read: $($r.Label)" }
-        foreach ($want in '--label coder.vision.port=24123', '--publish 127.0.0.1:24123:9999', '--env VISION_PUBLIC_PORT=24123') {
+        foreach ($want in '--label coder.vision.port=24123', '--publish 127.0.0.1:24123:9999', '--env VISION_PUBLIC_PORT=24123', '--env CODER_HOST_OS=windows') {
             if ($r.Pairs -notcontains $want) { throw "New-CoderContainer does not pass '$want'" }
         }
         $vm = $r.VisionMount

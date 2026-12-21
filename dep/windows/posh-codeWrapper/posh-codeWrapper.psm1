@@ -1035,6 +1035,10 @@ function New-CoderContainer {
         '--env', "CODER_WORKDIR=$($Key.Mount)",
         '--env', "VISION_PUBLIC_PORT=$VisionPort",
         '--env', "HARNESS_PUBLIC_PORT=$HarnessPort",
+        # This module only runs on Windows, where Docker Desktop's file sharing ignores file modes
+        # and cdh refuses its credentials file on the ~/.coder/cdh mount; the image moves that one
+        # file to the coder-secrets volume when told. Derived, so never in PassThroughVars.
+        '--env', 'CODER_HOST_OS=windows',
         '--shm-size','1g',
         '--init',
         '--stop-timeout','30',
