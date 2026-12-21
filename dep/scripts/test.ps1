@@ -1450,6 +1450,30 @@ try {
         }
     }
 
+    Test-Step 'a Windows container created before CODER_HOST_OS gets a recreate hint' {
+        # The image keeps cdh's credentials off the ~/.coder/cdh mount only for a container created
+        # with CODER_HOST_OS=windows, and a container keeps the environment it was created with, so
+        # one created before the flag answers the Harness login with 503 until it is recreated.
+        $m = Get-Module posh-codeWrapper
+        $out = & $m {
+            $r = @{}
+            foreach ($case in 'Old', 'New') {
+                $script:CoderTestEnv = if ($case -eq 'New') { @('PATH=/x', 'CODER_HOST_OS=windows') } else { @('PATH=/x') }
+                function script:docker {
+                    if ($args -contains 'inspect') { Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global; $script:CoderTestEnv }
+                    else { Set-Variable -Name LASTEXITCODE -Value 3 -Scope Global }
+                }
+                try { $r[$case] = (Show-CoderHarnessUrl -Name n -Port 26123 6>&1 | Out-String) }
+                finally { Remove-Item Function:\docker -ErrorAction SilentlyContinue }
+            }
+            Remove-Variable -Name CoderTestEnv -Scope Script -ErrorAction SilentlyContinue
+            $r
+        }
+        $hint = 'was created before CODER_HOST_OS existed'
+        if ($out.Old -notlike "*$hint*") { throw "no recreate hint for a container without CODER_HOST_OS: $($out.Old)" }
+        if ($out.New -like "*$hint*") { throw "a container with CODER_HOST_OS=windows was told to recreate: $($out.New)" }
+    }
+
     Test-Step 'the macOS host side holds its contracts' {
         # dep/macos/bin/coder is a bash PORT of this module, so the lists the
         # two must agree on - PassThroughVars, SharedVolumes, the command set -
