@@ -1307,6 +1307,11 @@ try {
         Assert-Equal 'http://host.docker.internal:19225' $j.url 'url'; Assert-Equal 'coder-a-1' $j.container 'container'
         Assert-Equal $tok $j.token 'token'; Assert-Equal 1 $j.version 'version'
         Assert-True ($c.Args[-1] -like '*umask 077*broker.json.tmp*mv*/run/coder/broker.json*') "script: $($c.Args[-1])"
+        # The Harness's playwright server started at boot, before this file existed: browser-sync
+        # restarts it onto the broker. Only after a written file, and an older image without the
+        # command must not turn the sync into a failure.
+        Assert-True ($c.Args[-1] -like '*/run/coder/broker.json && *coder-harness-web browser-sync*') "browser-sync after the write: $($c.Args[-1])"
+        Assert-True ($c.Args[-1] -like '*browser-sync*; true*') "browser-sync cannot fail the sync: $($c.Args[-1])"
     }
 
     Test-Step 'wrapper: the start hook skips local, never fails, and syncs every container only when it started the broker' {

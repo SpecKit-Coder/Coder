@@ -983,6 +983,9 @@ function Sync-CoderBrokerToken {
         Writes /run/coder/broker.json into one container: the broker's URL and that
         container's own token. Through stdin, never argv, so the token is in no process
         list and no `docker inspect`. Replaced by rename, readable by coder alone.
+        Then `coder-harness-web browser-sync`, where the image has it: the Harness started
+        its playwright server at boot, before this file, and that moves it onto the broker
+        (or onto a rotated token). An older image without the command is not a failure.
     #>
     param([string]$Name, $State)
     $json = [ordered]@{
@@ -991,7 +994,7 @@ function Sync-CoderBrokerToken {
         token     = Get-CoderBrokerToken -Master $State.masterToken -Container $Name
         version   = 1
     } | ConvertTo-Json -Compress
-    $json | docker exec -i -u coder $Name sh -c 'umask 077; mkdir -p /run/coder && cat > /run/coder/broker.json.tmp && mv /run/coder/broker.json.tmp /run/coder/broker.json' 2>$null
+    $json | docker exec -i -u coder $Name sh -c 'umask 077; mkdir -p /run/coder && cat > /run/coder/broker.json.tmp && mv /run/coder/broker.json.tmp /run/coder/broker.json && { command -v coder-harness-web >/dev/null 2>&1 && coder-harness-web browser-sync >/dev/null 2>&1; true; }' 2>$null
     if ($LASTEXITCODE -ne 0) { throw "could not write /run/coder/broker.json in $Name" }
 }
 
