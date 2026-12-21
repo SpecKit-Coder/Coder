@@ -1468,7 +1468,10 @@ try {
                     else { Set-Variable -Name LASTEXITCODE -Value 3 -Scope Global }
                 }
                 try { $r[$case] = (Show-CoderHarnessUrl -Name n -Port 26123 6>&1 | Out-String) }
-                finally { Remove-Item Function:\docker -ErrorAction SilentlyContinue }
+                finally {
+                    Remove-Item Function:\docker -ErrorAction SilentlyContinue
+                    $global:LASTEXITCODE = 0
+                }
             }
             Remove-Variable -Name CoderTestEnv, CoderTestInspectRc -Scope Script -ErrorAction SilentlyContinue
             $r
@@ -1513,6 +1516,7 @@ try {
                     [pscustomobject]@{ Polls = $script:AwPolls; Forwards = $script:AwForwards }
                 } finally {
                     Remove-Item Function:\docker, Function:\Start-Process -ErrorAction SilentlyContinue
+                    $global:LASTEXITCODE = 0
                 }
             }
             if (-not $script:AuthWatchLoop) { throw 'the module has no $script:AuthWatchLoop' }
@@ -1573,4 +1577,7 @@ finally {
         exit 1
     }
     Write-Host 'all checks passed' -ForegroundColor Green
+    # GitHub's pwsh wrapper ends the step with `exit $LASTEXITCODE`; a stubbed native
+    # failure must not turn a green run red.
+    exit 0
 }
