@@ -1236,6 +1236,13 @@ try {
         }
     }
 
+    # The host browser broker: tokens, request gate, CDP target filter, state
+    # file, and (where Edge or Chrome is installed) the broker itself against a
+    # real browser with a stub docker. Also runs on its own:
+    #   pwsh -NoProfile -File dep/scripts/broker-checks.ps1
+    Write-Host "`nbrowser broker" -ForegroundColor Cyan
+    . (Join-Path $PSScriptRoot 'broker-checks.ps1')
+
     Test-Step 'PSScriptAnalyzer is clean' {
         if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
             Write-Host '        (PSScriptAnalyzer not installed - skipped)' -ForegroundColor DarkGray

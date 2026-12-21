@@ -1,0 +1,999 @@
+// Host browser broker core: see Coder-Build/docs/superpowers/plans/2026-12-21-host-browser-broker.md.
+// Compiled by BrokerCore.ps1 (Import-CoderBrokerCore) with Add-Type.
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace CoderBroker
+{
+    /// <summary>
+    /// The master token lives in broker.json and never leaves the host. Each container gets
+    /// HMAC-SHA256(master, "container:" + name), recomputed per request, so a container's token
+    /// opens only that container's sessions and nothing needs storing per container.
+    /// </summary>
+    public static class Tokens
+    {
+        public static string NewMasterToken()
+        {
+            var b = new byte[32];
+            RandomNumberGenerator.Fill(b);
+            return Convert.ToHexString(b).ToLowerInvariant();
+        }
+
+        public static string ForContainer(string master, string container)
+        {
+            using (var h = new HMACSHA256(Encoding.UTF8.GetBytes(master)))
+                return Convert.ToHexString(h.ComputeHash(Encoding.UTF8.GetBytes("container:" + container))).ToLowerInvariant();
+        }
+
+        /// <summary>Constant-time for equal lengths; a null or empty expected value never matches.</summary>
+        public static bool Matches(string expected, string presented)
+        {
+            if (string.IsNullOrEmpty(expected) || presented == null) return false;
+            var a = Encoding.UTF8.GetBytes(expected);
+            var b = Encoding.UTF8.GetBytes(presented);
+            return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+        }
+    }
+
+    public sealed class GateResult
+    {
+        public int Status;          // 200 = let through; anything else is the response code
+        public string Role;         // public | admin | container
+        public string Container;    // set for Role = container
+        public string Reason;
+        public static GateResult Fail(int status, string reason) { return new GateResult { Status = status, Reason = reason }; }
+    }
+
+    /// <summary>
+    /// Request checks, in the plan's order: Host allowlist (DNS rebinding), no Origin (no web page is
+    /// a legitimate caller), then the token for the path's role. Tokens are read from the
+    /// Authorization header only; the query string is never consulted.
+    /// </summary>
+    public static class Gate
+    {
+        static readonly System.Text.RegularExpressions.Regex ContainerName =
+            new System.Text.RegularExpressions.Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$");
+
+        public static bool ValidContainerName(string name) { return name != null && ContainerName.IsMatch(name); }
+
+        static string Bearer(string authorization)
+        {
+            const string scheme = "Bearer ";
+            return authorization != null && authorization.StartsWith(scheme, StringComparison.Ordinal)
+                ? authorization.Substring(scheme.Length) : null;
+        }
+
+        public static GateResult Check(string method, string path, string host, string origin, string authorization,
+                                       string containerHeader, int port, string master)
+        {
+            string h = (host ?? "").ToLowerInvariant(), p = ":" + port;
+            if (h != "127.0.0.1" + p && h != "localhost" + p && h != "host.docker.internal" + p)
+                return GateResult.Fail(421, "Host not allowed");
+            // Browsers send a value or the literal "null"; an empty header is treated as absent.
+            if (!string.IsNullOrEmpty(origin)) return GateResult.Fail(403, "requests from web pages are refused");
+
+            string route = path ?? "";
+            int q = route.IndexOf('?');
+            if (q >= 0) route = route.Substring(0, q);
+
+            if (route == "/health")
+                return method == "GET" ? new GateResult { Status = 200, Role = "public" } : GateResult.Fail(405, "GET only");
+
+            if (route.StartsWith("/v1/admin/", StringComparison.Ordinal))
+                return Tokens.Matches(master, Bearer(authorization))
+                    ? new GateResult { Status = 200, Role = "admin" } : GateResult.Fail(401, "admin token required");
+
+            bool sessions = route == "/v1/sessions" || route.StartsWith("/v1/sessions/", StringComparison.Ordinal);
+            bool cdp = route.StartsWith("/cdp/", StringComparison.Ordinal);
+            if (!sessions && !cdp) return GateResult.Fail(404, "not found");
+
+            if (string.IsNullOrEmpty(containerHeader)) return GateResult.Fail(401, "X-Coder-Container required");
+            if (!ValidContainerName(containerHeader)) return GateResult.Fail(400, "invalid container name");
+            if (string.IsNullOrEmpty(master) || !Tokens.Matches(Tokens.ForContainer(master, containerHeader), Bearer(authorization)))
+                return GateResult.Fail(401, "container token required");
+            if (cdp)
+            {
+                int slash = route.IndexOf('/', 5);
+                string named = slash < 0 ? route.Substring(5) : route.Substring(5, slash - 5);
+                if (named != containerHeader) return GateResult.Fail(403, "token is for another container");
+            }
+            return new GateResult { Status = 200, Role = "container", Container = containerHeader };
+        }
+    }
+
+    /// <summary>Sliding window per key (the container name, or "admin").</summary>
+    public sealed class RateLimiter
+    {
+        readonly int max; readonly TimeSpan window;
+        readonly Dictionary<string, Queue<DateTime>> hits = new Dictionary<string, Queue<DateTime>>();
+        public RateLimiter(int max, TimeSpan window) { this.max = max; this.window = window; }
+
+        public bool Allow(string key, DateTime now)
+        {
+            lock (hits)
+            {
+                Queue<DateTime> q;
+                if (!hits.TryGetValue(key, out q)) hits[key] = q = new Queue<DateTime>();
+                while (q.Count > 0 && now - q.Peek() >= window) q.Dequeue();
+                if (q.Count >= max) return false;
+                q.Enqueue(now);
+                return true;
+            }
+        }
+    }
+
+    /// <summary>What the broker needs to know about a container, from `docker inspect` labels.</summary>
+    public sealed class ContainerInfo
+    {
+        public string Name; public string Hash; public int HarnessPort;
+
+        /// <summary>Null unless the container is running, labelled coder.managed=1 and has a coder.hash.</summary>
+        public static ContainerInfo FromInspect(string name, string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            try
+            {
+                var arr = JsonNode.Parse(json) as JsonArray;
+                if (arr == null || arr.Count == 0) return null;
+                var c = arr[0];
+                if ((bool?)c["State"]?["Running"] != true) return null;
+                var labels = c["Config"]?["Labels"];
+                if ((string)labels?["coder.managed"] != "1") return null;
+                string hash = (string)labels["coder.hash"];
+                if (string.IsNullOrEmpty(hash)) return null;
+                int port;
+                int.TryParse((string)labels["coder.harness.port"], out port);
+                return new ContainerInfo { Name = name, Hash = hash, HarnessPort = port };
+            }
+            catch (JsonException) { return null; }
+        }
+    }
+
+    /// <summary>Container name -> ContainerInfo through an injected inspect function, cached for a TTL.</summary>
+    public sealed class ContainerResolver
+    {
+        readonly Func<string, string> inspect; readonly TimeSpan ttl;
+        readonly ConcurrentDictionary<string, Tuple<DateTime, ContainerInfo>> cache = new ConcurrentDictionary<string, Tuple<DateTime, ContainerInfo>>();
+        public ContainerResolver(Func<string, string> inspect, TimeSpan ttl) { this.inspect = inspect; this.ttl = ttl; }
+
+        public ContainerInfo Resolve(string name, DateTime now) { return Resolve(name, now, false); }
+
+        public ContainerInfo Resolve(string name, DateTime now, bool fresh)
+        {
+            Tuple<DateTime, ContainerInfo> hit;
+            if (!fresh && cache.TryGetValue(name, out hit) && now - hit.Item1 < ttl) return hit.Item2;
+            var info = ContainerInfo.FromInspect(name, inspect(name));
+            cache[name] = Tuple.Create(now, info);
+            return info;
+        }
+
+        /// <summary>`docker inspect name` through the given docker executable; stdout, or null on failure.</summary>
+        public static Func<string, string> Docker(string dockerPath)
+        {
+            return name =>
+            {
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo(dockerPath) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+                    psi.ArgumentList.Add("inspect");
+                    psi.ArgumentList.Add(name);
+                    using (var p = System.Diagnostics.Process.Start(psi))
+                    {
+                        var stdout = p.StandardOutput.ReadToEndAsync();
+                        p.StandardError.ReadToEnd();
+                        if (!p.WaitForExit(10000)) { try { p.Kill(); } catch { } return null; }
+                        return p.ExitCode == 0 ? stdout.Result : null;
+                    }
+                }
+                catch (Exception) { return null; }
+            };
+        }
+    }
+
+    public enum Dest { Client, Edge }
+
+    public sealed class Outgoing
+    {
+        public Dest To; public byte[] Data;
+        public Outgoing(Dest to, byte[] data) { To = to; Data = data; }
+    }
+
+    /// <summary>
+    /// The access boundary between one container's CDP connection and a shared Edge instance.
+    /// The container sees only page targets in <c>allowed</c> (tabs the broker opened for it), tabs it
+    /// creates itself, and popups of those; the harness tab, the user's tabs and extension targets stay
+    /// invisible and untouchable. Pure: every call returns the messages to send, in order.
+    /// Rules are applied to browser-level traffic: the root connection and any session attached to the
+    /// browser target. Proven against Playwright 1.56 and Edge 159 in Phase 0 (P5).
+    /// </summary>
+    public sealed class TargetFilter
+    {
+        public const long ProxyIdBase = 2000000000;
+        static readonly HashSet<string> Guarded = new HashSet<string> {
+            "Target.attachToTarget", "Target.activateTarget", "Target.closeTarget", "Target.getTargetInfo", "Target.exposeDevToolsProtocol" };
+
+        readonly ConcurrentDictionary<string, byte> allowed;
+        readonly Action<string> onAdopted;
+        readonly HashSet<string> hiddenSessions = new HashSet<string>();
+        readonly HashSet<string> browserSessions = new HashSet<string>();
+        readonly Dictionary<string, string> pending = new Dictionary<string, string>();   // "<sessionId>:<id>" -> method
+        readonly List<byte[]> held = new List<byte[]>();
+        int pendingCreates;
+        long proxyId = ProxyIdBase;
+        readonly object gate = new object();
+
+        public TargetFilter(ConcurrentDictionary<string, byte> allowed, Action<string> onAdopted)
+        {
+            this.allowed = allowed; this.onAdopted = onAdopted;
+        }
+
+        bool BrowserLevel(string sessionId) { return sessionId == null || browserSessions.Contains(sessionId); }
+        static string Key(string sessionId, long id) { return (sessionId ?? "") + ":" + id; }
+        static byte[] Bytes(JsonNode n) { return Encoding.UTF8.GetBytes(n.ToJsonString()); }
+
+        /// <summary>Top-level id / method / sessionId without materialising params or result.</summary>
+        public static void Peek(byte[] data, out long id, out string method, out string sessionId)
+        {
+            id = -1; method = null; sessionId = null;
+            var r = new Utf8JsonReader(data);
+            if (!r.Read() || r.TokenType != JsonTokenType.StartObject) return;
+            while (r.Read() && r.TokenType == JsonTokenType.PropertyName)
+            {
+                string name = r.GetString();
+                r.Read();
+                if (name == "id" && r.TokenType == JsonTokenType.Number) id = r.GetInt64();
+                else if (name == "method" && r.TokenType == JsonTokenType.String) method = r.GetString();
+                else if (name == "sessionId" && r.TokenType == JsonTokenType.String) sessionId = r.GetString();
+                else r.Skip();
+            }
+        }
+
+        bool Visible(JsonNode info)
+        {
+            string id = (string)info["targetId"], type = (string)info["type"], opener = (string)info["openerId"];
+            if (type == "browser") return true;
+            if (id != null && allowed.ContainsKey(id)) return true;
+            if (type == "page" && opener != null && allowed.ContainsKey(opener)) { Adopt(id); return true; }
+            return false;
+        }
+
+        void Adopt(string id)
+        {
+            if (id != null && allowed.TryAdd(id, 0) && onAdopted != null) onAdopted(id);
+        }
+
+        // An attach or discovery event for an unknown, opener-less page while a createTarget is in flight
+        // may be the tab being created: Edge sends its attach BEFORE the createTarget reply.
+        bool MaybeCreated(JsonNode info)
+        {
+            return pendingCreates > 0 && (string)info["type"] == "page" && info["openerId"] == null;
+        }
+
+        public List<Outgoing> FromClient(byte[] data)
+        {
+            lock (gate)
+            {
+                var o = new List<Outgoing>();
+                long id; string method, sessionId;
+                Peek(data, out id, out method, out sessionId);
+                if (method != null && method.StartsWith("Target.", StringComparison.Ordinal) && BrowserLevel(sessionId))
+                {
+                    var msg = JsonNode.Parse(data);
+                    string target = (string)msg["params"]?["targetId"];
+                    if (Guarded.Contains(method) && target != null && !allowed.ContainsKey(target))
+                    {
+                        var err = new JsonObject { ["id"] = id, ["error"] = new JsonObject {
+                            ["code"] = -32000, ["message"] = "No target with given id found (hidden by coder broker)" } };
+                        if (sessionId != null) err["sessionId"] = sessionId;
+                        o.Add(new Outgoing(Dest.Client, Bytes(err)));
+                        return o;
+                    }
+                    if (method == "Target.createTarget") pendingCreates++;
+                    if (method == "Target.createTarget" || method == "Target.getTargets" || method == "Target.attachToBrowserTarget")
+                        pending[Key(sessionId, id)] = method;
+                }
+                o.Add(new Outgoing(Dest.Edge, data));
+                return o;
+            }
+        }
+
+        public List<Outgoing> FromEdge(byte[] data)
+        {
+            lock (gate)
+            {
+                var o = new List<Outgoing>();
+                Route(data, o);
+                return o;
+            }
+        }
+
+        void Hide(string sessionId, bool waiting, List<Outgoing> o)
+        {
+            hiddenSessions.Add(sessionId);
+            if (waiting)
+                o.Add(new Outgoing(Dest.Edge, Bytes(new JsonObject {
+                    ["id"] = ++proxyId, ["method"] = "Runtime.runIfWaitingForDebugger", ["sessionId"] = sessionId })));
+            o.Add(new Outgoing(Dest.Edge, Bytes(new JsonObject {
+                ["id"] = ++proxyId, ["method"] = "Target.detachFromTarget", ["params"] = new JsonObject { ["sessionId"] = sessionId } })));
+        }
+
+        void Route(byte[] data, List<Outgoing> o)
+        {
+            long id; string method, sessionId;
+            Peek(data, out id, out method, out sessionId);
+
+            if (id >= ProxyIdBase) return;                                           // reply to the proxy's own command
+            if (sessionId != null && hiddenSessions.Contains(sessionId)) return;     // anything on a hidden session
+
+            if (!BrowserLevel(sessionId)) { o.Add(new Outgoing(Dest.Client, data)); return; }
+
+            string m;
+            if (id >= 0 && pending.TryGetValue(Key(sessionId, id), out m))
+            {
+                pending.Remove(Key(sessionId, id));
+                var msg = JsonNode.Parse(data);
+                if (m == "Target.createTarget")
+                {
+                    pendingCreates--;
+                    Adopt((string)msg["result"]?["targetId"]);
+                    var release = held.ToArray();
+                    held.Clear();
+                    foreach (var h in release) Route(h, o);                         // allowed ones forward, others hide
+                }
+                else if (m == "Target.attachToBrowserTarget")
+                {
+                    string bs = (string)msg["result"]?["sessionId"];
+                    if (bs != null) browserSessions.Add(bs);
+                }
+                else if (m == "Target.getTargets" && msg["result"]?["targetInfos"] is JsonArray list)
+                {
+                    for (int i = list.Count - 1; i >= 0; i--) if (!Visible(list[i])) list.RemoveAt(i);
+                    o.Add(new Outgoing(Dest.Client, Bytes(msg)));
+                    return;
+                }
+                o.Add(new Outgoing(Dest.Client, data));
+                return;
+            }
+
+            if (method != null && method.StartsWith("Target.", StringComparison.Ordinal))
+            {
+                var msg = JsonNode.Parse(data);
+                var p = msg["params"];
+                switch (method)
+                {
+                    case "Target.attachedToTarget":
+                        {
+                            var info = p["targetInfo"];
+                            if ((string)info["type"] == "browser") browserSessions.Add((string)p["sessionId"]);
+                            if (Visible(info)) break;
+                            if (MaybeCreated(info)) { held.Add(data); return; }
+                            Hide((string)p["sessionId"], (bool?)p["waitingForDebugger"] == true, o);
+                            return;
+                        }
+                    case "Target.targetCreated":
+                    case "Target.targetInfoChanged":
+                        {
+                            var info = p["targetInfo"];
+                            if (Visible(info)) break;
+                            if (MaybeCreated(info)) { held.Add(data); return; }
+                            return;
+                        }
+                    case "Target.targetDestroyed":
+                    case "Target.targetCrashed":
+                        if (!allowed.ContainsKey((string)p["targetId"] ?? "")) return;
+                        break;
+                    case "Target.detachedFromTarget":
+                        if (p["sessionId"] != null && hiddenSessions.Contains((string)p["sessionId"])) return;
+                        break;
+                }
+            }
+            o.Add(new Outgoing(Dest.Client, data));
+        }
+    }
+
+    // ======================================================================= runtime ==
+
+    public sealed class BrokerError : Exception
+    {
+        public int Status; public string Code;
+        public BrokerError(int status, string code, string message) : base(message) { Status = status; Code = code; }
+    }
+
+    public sealed class TargetSummary { public string Id, Type, Url, Title; }
+
+    /// <summary>
+    /// One Edge process with a dedicated profile and a random CDP port (read from DevToolsActivePort).
+    /// The broker talks to it over short-lived browser-level WebSockets; containers reach it only
+    /// through the filtering proxy.
+    /// </summary>
+    public sealed class BrowserInstance
+    {
+        public readonly string Key, ProfileDir, BrowserPath;
+        public Process Proc; public int EdgePort; public string BrowserWsPath; public string Version;
+        readonly object launchLock = new object();
+        static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+
+        public BrowserInstance(string key, string profileDir, string browserPath) { Key = key; ProfileDir = profileDir; BrowserPath = browserPath; }
+
+        public bool Alive()
+        {
+            if (EdgePort <= 0) return false;
+            try
+            {
+                using (var cts = new CancellationTokenSource(1500))
+                    return Http.GetAsync("http://127.0.0.1:" + EdgePort + "/json/version", cts.Token).Result.IsSuccessStatusCode;
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Starts Edge if it is not answering: the user may have closed the window.</summary>
+        public void Ensure()
+        {
+            lock (launchLock)
+            {
+                if (Alive()) return;
+                Directory.CreateDirectory(ProfileDir);
+                string portFile = Path.Combine(ProfileDir, "DevToolsActivePort");
+                try { File.Delete(portFile); } catch (IOException) { }
+                var psi = new ProcessStartInfo(BrowserPath) { UseShellExecute = false };
+                foreach (var a in new[] { "--user-data-dir=" + ProfileDir, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank" })
+                    psi.ArgumentList.Add(a);
+                Proc = Process.Start(psi);
+                string[] lines = null;
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (DateTime.UtcNow < deadline)
+                {
+                    try { if (File.Exists(portFile)) { lines = File.ReadAllLines(portFile); if (lines.Length >= 2) break; } }
+                    catch (IOException) { }
+                    if (Proc.HasExited) break;
+                    Thread.Sleep(100);
+                }
+                if (lines == null || lines.Length < 2)
+                {
+                    EdgePort = 0;
+                    // A process that exits at once handed the profile to an Edge already running on it without CDP.
+                    throw Proc.HasExited
+                        ? new BrokerError(409, "profile-in-use", "the profile " + ProfileDir + " is open in another browser process without remote debugging")
+                        : new BrokerError(503, "browser-start-failed", "the browser did not open its debugging port within 15 s");
+                }
+                EdgePort = int.Parse(lines[0].Trim());
+                BrowserWsPath = lines[1].Trim();
+                try { Version = (string)JsonNode.Parse(Http.GetStringAsync("http://127.0.0.1:" + EdgePort + "/json/version").Result)["Browser"]; }
+                catch (Exception) { Version = null; }
+            }
+        }
+
+        /// <summary>One browser-level CDP command over its own short-lived connection.</summary>
+        public JsonNode Cdp(string method, JsonObject parameters, int timeoutMs = 10000)
+        {
+            using (var ws = new ClientWebSocket())
+            using (var cts = new CancellationTokenSource(timeoutMs))
+            {
+                ws.Options.KeepAliveInterval = TimeSpan.Zero;
+                ws.ConnectAsync(new Uri("ws://127.0.0.1:" + EdgePort + BrowserWsPath), cts.Token).Wait();
+                var msg = new JsonObject { ["id"] = 1, ["method"] = method, ["params"] = parameters ?? new JsonObject() };
+                var b = Encoding.UTF8.GetBytes(msg.ToJsonString());
+                ws.SendAsync(new ArraySegment<byte>(b), WebSocketMessageType.Text, true, cts.Token).Wait();
+                var buf = new byte[1 << 16];
+                while (true)
+                {
+                    var ms = new MemoryStream();
+                    WebSocketReceiveResult r;
+                    do { r = ws.ReceiveAsync(new ArraySegment<byte>(buf), cts.Token).Result; ms.Write(buf, 0, r.Count); }
+                    while (!r.EndOfMessage);
+                    if (r.MessageType == WebSocketMessageType.Close) throw new BrokerError(502, "cdp-closed", method + ": connection closed");
+                    var reply = JsonNode.Parse(ms.ToArray());
+                    if (reply["id"] != null && (long)reply["id"] == 1)
+                    {
+                        if (reply["error"] != null) throw new BrokerError(502, "cdp-error", method + ": " + (string)reply["error"]["message"]);
+                        try { ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None).Wait(1000); } catch (Exception) { }
+                        return reply["result"];
+                    }
+                }
+            }
+        }
+
+        public string CreateTarget(string url) { return (string)Cdp("Target.createTarget", new JsonObject { ["url"] = url })["targetId"]; }
+        public void CloseTarget(string id) { Cdp("Target.closeTarget", new JsonObject { ["targetId"] = id }); }
+        public void Activate(string id) { Cdp("Target.activateTarget", new JsonObject { ["targetId"] = id }); }
+
+        public List<TargetSummary> PageTargets()
+        {
+            var list = new List<TargetSummary>();
+            foreach (var t in (JsonArray)Cdp("Target.getTargets", null)["targetInfos"])
+                if ((string)t["type"] == "page")
+                    list.Add(new TargetSummary { Id = (string)t["targetId"], Type = "page", Url = (string)t["url"], Title = (string)t["title"] });
+            return list;
+        }
+
+        public void Close()
+        {
+            if (Alive()) { try { Cdp("Browser.close", null, 3000); } catch (Exception) { } }
+            try { if (Proc != null && !Proc.WaitForExit(5000)) Proc.Kill(true); } catch (Exception) { }
+            EdgePort = 0;
+        }
+    }
+
+    public sealed class BrokerSession { public string SessionId, TargetId, Label; public DateTime CreatedAt; }
+
+    /// <summary>Per container: its allow-list (shared with every filter on its connections), sessions and harness tabs.</summary>
+    public sealed class ContainerState
+    {
+        public string Name, Hash; public int HarnessPort;
+        public readonly ConcurrentDictionary<string, byte> Allowed = new ConcurrentDictionary<string, byte>();
+        public readonly ConcurrentDictionary<string, BrokerSession> Sessions = new ConcurrentDictionary<string, BrokerSession>();
+        public readonly ConcurrentDictionary<string, byte> HarnessTargets = new ConcurrentDictionary<string, byte>();
+    }
+
+    public sealed class BrokerOptions
+    {
+        public int Port = 19220; public int PortTries = 20;
+        public string Master, StateDirectory, BrowserPath, LogPath;
+        public string Mode = "project";                       // project | shared
+        public Func<string, string> Inspect;
+        public int CleanupSeconds = 60;
+        public string PolicyBlocked;                          // detail when Edge policy forbids CDP, else null
+        public string[] SiteBlocklist = new string[0];
+    }
+
+    public sealed class BrokerServer
+    {
+        const int MaxBody = 16 * 1024;
+        readonly BrokerOptions o;
+        readonly ContainerResolver resolver;
+        readonly RateLimiter limiter = new RateLimiter(30, TimeSpan.FromSeconds(10));
+        readonly ConcurrentDictionary<string, BrowserInstance> instances = new ConcurrentDictionary<string, BrowserInstance>();
+        readonly ConcurrentDictionary<string, ContainerState> containers = new ConcurrentDictionary<string, ContainerState>();
+        readonly ManualResetEventSlim stopping = new ManualResetEventSlim(false);
+        readonly object logLock = new object();
+        static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        HttpListener listener;
+        public int BoundPort { get; private set; }
+
+        public BrokerServer(BrokerOptions options)
+        {
+            o = options;
+            resolver = new ContainerResolver(o.Inspect, TimeSpan.FromSeconds(60));
+        }
+
+        // ------------------------------------------------------------------ lifecycle --
+
+        /// <summary>Binds the first free port from options.Port; returns it.</summary>
+        public int Start()
+        {
+            for (int i = 0; i < o.PortTries; i++)
+            {
+                var l = new HttpListener();
+                l.Prefixes.Add("http://127.0.0.1:" + (o.Port + i) + "/");
+                try { l.Start(); listener = l; BoundPort = o.Port + i; break; }
+                catch (HttpListenerException) { try { l.Close(); } catch (Exception) { } }
+            }
+            if (listener == null) throw new BrokerError(500, "no-port", "no free port in " + o.Port + "-" + (o.Port + o.PortTries - 1));
+            Log("listening 127.0.0.1:" + BoundPort + " mode=" + o.Mode + (o.PolicyBlocked != null ? " policy-blocked" : ""));
+            return BoundPort;
+        }
+
+        /// <summary>Serves until POST /v1/admin/shutdown, then closes the browsers it started.</summary>
+        public void Run()
+        {
+            var accept = Task.Run(AcceptLoop);
+            var cleanup = new Timer(_ => { try { CleanupOnce(); } catch (Exception e) { Log("cleanup error " + e.GetType().Name + ": " + e.Message); } },
+                                    null, o.CleanupSeconds * 1000, o.CleanupSeconds * 1000);
+            stopping.Wait();
+            cleanup.Dispose();
+            Log("shutting down");
+            foreach (var inst in instances.Values) inst.Close();
+            try { listener.Stop(); listener.Close(); } catch (Exception) { }
+        }
+
+        async Task AcceptLoop()
+        {
+            while (!stopping.IsSet)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync(); }
+                catch (Exception) { if (stopping.IsSet) return; continue; }
+                _ = Task.Run(() => Handle(ctx));
+            }
+        }
+
+        // -------------------------------------------------------------------- helpers --
+
+        void Log(string line)
+        {
+            if (o.LogPath == null) return;
+            lock (logLock)
+            {
+                try
+                {
+                    var fi = new FileInfo(o.LogPath);
+                    if (fi.Exists && fi.Length > 5 * 1024 * 1024) File.Move(o.LogPath, o.LogPath + ".1", true);
+                    File.AppendAllText(o.LogPath, DateTime.UtcNow.ToString("o") + " " + line + Environment.NewLine);
+                }
+                catch (IOException) { }
+            }
+        }
+
+        /// <summary>Path with ids replaced, for the log: never a query string, never a token.</summary>
+        static string Template(string path)
+        {
+            var parts = path.Split('/');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (i > 0 && (parts[i - 1] == "sessions" || parts[i - 1] == "browser" || parts[i - 1] == "page" || parts[i - 1] == "containers" || parts[i - 1] == "cdp" || parts[i - 1] == "close" || parts[i - 1] == "activate"))
+                    parts[i] = "{id}";
+            }
+            return string.Join("/", parts);
+        }
+
+        static void Json(HttpListenerContext ctx, int status, JsonNode body)
+        {
+            var b = Encoding.UTF8.GetBytes(body.ToJsonString());
+            try
+            {
+                ctx.Response.StatusCode = status;
+                ctx.Response.ContentType = "application/json; charset=utf-8";
+                ctx.Response.ContentLength64 = b.Length;
+                ctx.Response.OutputStream.Write(b, 0, b.Length);
+                ctx.Response.Close();
+            }
+            catch (Exception) { }
+        }
+
+        static JsonObject Err(string code, string message) { return new JsonObject { ["error"] = code, ["message"] = message }; }
+
+        static string ReadBody(HttpListenerRequest req)
+        {
+            if (req.ContentLength64 > MaxBody) throw new BrokerError(413, "too-large", "request body over 16 KiB");
+            if (!req.HasEntityBody) return "";
+            var ms = new MemoryStream();
+            var buf = new byte[4096];
+            int n;
+            while ((n = req.InputStream.Read(buf, 0, buf.Length)) > 0)
+            {
+                ms.Write(buf, 0, n);
+                if (ms.Length > MaxBody) throw new BrokerError(413, "too-large", "request body over 16 KiB");
+            }
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        static JsonObject ParseObject(string body)
+        {
+            if (string.IsNullOrWhiteSpace(body)) return new JsonObject();
+            try { return JsonNode.Parse(body) as JsonObject ?? throw new BrokerError(400, "bad-json", "body must be a JSON object"); }
+            catch (JsonException) { throw new BrokerError(400, "bad-json", "body is not valid JSON"); }
+        }
+
+        BrowserInstance InstanceFor(ContainerState c)
+        {
+            if (o.BrowserPath == null) throw new BrokerError(503, "no-browser", "neither Edge nor Chrome was found on the host");
+            string key = o.Mode == "shared" ? "shared" : c.Hash;
+            var inst = instances.GetOrAdd(key, k => new BrowserInstance(k, Path.Combine(o.StateDirectory, "profiles", k), o.BrowserPath));
+            inst.Ensure();
+            return inst;
+        }
+
+        ContainerState Container(string name, bool fresh)
+        {
+            var info = resolver.Resolve(name, DateTime.UtcNow, fresh);
+            if (info == null) throw new BrokerError(404, "unknown-container", name + " is not a running coder container");
+            var c = containers.GetOrAdd(name, n => new ContainerState { Name = n });
+            c.Hash = info.Hash; c.HarnessPort = info.HarnessPort;
+            return c;
+        }
+
+        BrokerSession Register(ContainerState c, string targetId, string label)
+        {
+            c.Allowed.TryAdd(targetId, 0);
+            foreach (var existing in c.Sessions.Values) if (existing.TargetId == targetId) return existing;
+            var s = new BrokerSession { SessionId = Tokens.NewMasterToken().Substring(0, 16), TargetId = targetId, Label = label, CreatedAt = DateTime.UtcNow };
+            c.Sessions[s.SessionId] = s;
+            return s;
+        }
+
+        /// <summary>Drops sessions whose tab is gone (closed by the user, or by the agent).</summary>
+        void Prune(ContainerState c, BrowserInstance inst)
+        {
+            var live = new HashSet<string>(inst.PageTargets().Select(t => t.Id));
+            foreach (var s in c.Sessions.Values.ToList())
+                if (!live.Contains(s.TargetId)) { BrokerSession _; c.Sessions.TryRemove(s.SessionId, out _); byte __; c.Allowed.TryRemove(s.TargetId, out __); }
+            foreach (var h in c.HarnessTargets.Keys.ToList()) if (!live.Contains(h)) { byte _; c.HarnessTargets.TryRemove(h, out _); }
+        }
+
+        static JsonObject SessionJson(BrokerSession s)
+        {
+            return new JsonObject { ["sessionId"] = s.SessionId, ["targetId"] = s.TargetId, ["label"] = s.Label, ["createdAt"] = s.CreatedAt.ToString("o") };
+        }
+
+        /// <summary>Closes a container's agent tabs and forgets its sessions; the window and harness tab stay.</summary>
+        void Forget(ContainerState c)
+        {
+            BrowserInstance inst;
+            string key = o.Mode == "shared" ? "shared" : c.Hash;
+            instances.TryGetValue(key ?? "", out inst);
+            foreach (var s in c.Sessions.Values.ToList())
+            {
+                if (inst != null && inst.Alive()) { try { inst.CloseTarget(s.TargetId); } catch (Exception) { } }
+                BrokerSession _; c.Sessions.TryRemove(s.SessionId, out _);
+            }
+            c.Allowed.Clear();
+            Log("forgot container " + c.Name);
+        }
+
+        public void CleanupOnce()
+        {
+            foreach (var c in containers.Values.ToList())
+            {
+                if (c.Sessions.IsEmpty) continue;
+                var info = resolver.Resolve(c.Name, DateTime.UtcNow, true);
+                if (info == null) { Forget(c); continue; }
+                BrowserInstance inst;
+                if (instances.TryGetValue(o.Mode == "shared" ? "shared" : c.Hash, out inst) && inst.Alive())
+                    try { Prune(c, inst); } catch (Exception) { }
+            }
+        }
+
+        // ---------------------------------------------------------------------- routing --
+
+        async Task Handle(HttpListenerContext ctx)
+        {
+            var req = ctx.Request;
+            string path = req.Url.AbsolutePath, method = req.HttpMethod;
+            string host = req.Headers["Host"];
+            int status = 500; string who = "-";
+            try
+            {
+                var g = Gate.Check(method, req.RawUrl, host, req.Headers["Origin"], req.Headers["Authorization"], req.Headers["X-Coder-Container"], BoundPort, o.Master);
+                who = g.Container ?? g.Role ?? "-";
+                if (g.Status != 200) { status = g.Status; Json(ctx, status, Err("refused", g.Reason)); return; }
+                if (g.Role != "public" && !limiter.Allow(g.Role == "admin" ? "admin" : g.Container, DateTime.UtcNow))
+                {
+                    status = 429; Json(ctx, status, Err("rate-limited", "more than 30 requests in 10 s")); return;
+                }
+                if (g.Role == "public") status = Health(ctx);
+                else if (g.Role == "admin") status = Admin(ctx, method, path);
+                else if (path.StartsWith("/cdp/", StringComparison.Ordinal)) status = await Cdp(ctx, g.Container, path, host);
+                else status = Sessions(ctx, g.Container, method, path, host);
+            }
+            catch (Exception e)
+            {
+                var be = e as BrokerError ?? (e is AggregateException ae ? ae.Flatten().InnerExceptions.OfType<BrokerError>().FirstOrDefault() : null);
+                status = be != null ? be.Status : 500;
+                Json(ctx, status, Err(be != null ? be.Code : "internal", be != null ? be.Message : e.GetType().Name + ": " + e.Message));
+            }
+            finally { Log(method + " " + Template(path) + " " + who + " " + status); }
+        }
+
+        int Health(HttpListenerContext ctx)
+        {
+            var h = new JsonObject { ["ok"] = true, ["version"] = 1 };
+            if (o.PolicyBlocked != null) { h["ok"] = false; h["reason"] = "policy"; h["detail"] = o.PolicyBlocked; }
+            else if (o.BrowserPath == null) { h["ok"] = false; h["reason"] = "no-browser"; }
+            Json(ctx, 200, h);
+            return 200;
+        }
+
+        void RequireUsable()
+        {
+            if (o.PolicyBlocked != null) throw new BrokerError(503, "policy", o.PolicyBlocked);
+        }
+
+        int Sessions(HttpListenerContext ctx, string name, string method, string path, string host)
+        {
+            if (path == "/v1/sessions" && method == "POST")
+            {
+                RequireUsable();
+                var body = ParseObject(ReadBody(ctx.Request));
+                var c = Container(name, false);
+                var inst = InstanceFor(c);
+                BrokerSession s = null;
+                if ((bool?)body["reuse"] == true)
+                {
+                    Prune(c, inst);
+                    s = c.Sessions.Values.OrderByDescending(x => x.CreatedAt).FirstOrDefault();
+                }
+                if (s == null)
+                {
+                    string url = (string)body["url"] ?? "about:blank";
+                    s = Register(c, inst.CreateTarget(url), (string)body["label"] ?? "session");
+                }
+                var r = SessionJson(s);
+                r["cdpEndpoint"] = "http://" + host + "/cdp/" + name;
+                r["browser"] = inst.Version;
+                r["mode"] = o.Mode;
+                if (o.SiteBlocklist.Length > 0) r["policyWarning"] = "Edge blocks DevTools on: " + string.Join(", ", o.SiteBlocklist);
+                Json(ctx, 200, r);
+                return 200;
+            }
+            if (path == "/v1/sessions" && method == "GET")
+            {
+                var c = Container(name, false);
+                BrowserInstance inst;
+                bool alive = instances.TryGetValue(o.Mode == "shared" ? "shared" : c.Hash, out inst) && inst.Alive();
+                if (alive) Prune(c, inst);
+                var arr = new JsonArray();
+                foreach (var s in c.Sessions.Values.OrderBy(x => x.CreatedAt)) arr.Add(SessionJson(s));
+                Json(ctx, 200, new JsonObject {
+                    ["sessions"] = arr,
+                    ["browser"] = new JsonObject { ["alive"] = alive, ["version"] = alive ? inst.Version : null, ["mode"] = o.Mode } });
+                return 200;
+            }
+            if (path.StartsWith("/v1/sessions/", StringComparison.Ordinal) && method == "DELETE")
+            {
+                var c = Container(name, false);
+                string id = path.Substring("/v1/sessions/".Length);
+                BrokerSession s;
+                if (!c.Sessions.TryGetValue(id, out s)) throw new BrokerError(404, "unknown-session", "no such session for this container");
+                BrowserInstance inst;
+                if (instances.TryGetValue(o.Mode == "shared" ? "shared" : c.Hash, out inst) && inst.Alive())
+                    try { inst.CloseTarget(s.TargetId); } catch (BrokerError) { }
+                c.Sessions.TryRemove(id, out s);
+                byte _; c.Allowed.TryRemove(s.TargetId, out _);
+                Json(ctx, 200, new JsonObject { ["closed"] = true });
+                return 200;
+            }
+            throw new BrokerError(405, "method", method + " " + path + " is not supported");
+        }
+
+        int Admin(HttpListenerContext ctx, string method, string path)
+        {
+            if (path == "/v1/admin/status" && method == "GET")
+            {
+                var inst = new JsonArray();
+                foreach (var i in instances.Values)
+                    inst.Add(new JsonObject { ["key"] = i.Key, ["pid"] = i.Proc != null ? i.Proc.Id : 0, ["edgePort"] = i.EdgePort, ["browser"] = i.Version, ["alive"] = i.Alive() });
+                var cs = new JsonArray();
+                foreach (var c in containers.Values)
+                {
+                    var ss = new JsonArray(); foreach (var s in c.Sessions.Values) ss.Add(SessionJson(s));
+                    var hs = new JsonArray(); foreach (var h in c.HarnessTargets.Keys) hs.Add(h);
+                    cs.Add(new JsonObject { ["name"] = c.Name, ["hash"] = c.Hash, ["sessions"] = ss, ["harnessTargets"] = hs });
+                }
+                Json(ctx, 200, new JsonObject { ["mode"] = o.Mode, ["policy"] = o.PolicyBlocked, ["instances"] = inst, ["containers"] = cs });
+                return 200;
+            }
+            if (path == "/v1/admin/open" && method == "POST")
+            {
+                RequireUsable();
+                var body = ParseObject(ReadBody(ctx.Request));
+                string name = (string)body["container"];
+                if (!Gate.ValidContainerName(name)) throw new BrokerError(400, "bad-container", "container is required");
+                var c = Container(name, true);
+                var inst = InstanceFor(c);
+                bool harness = (bool?)body["harness"] == true;
+                if (harness && c.HarnessPort <= 0) throw new BrokerError(404, "no-harness", name + " has no coder.harness.port label");
+                string url = harness ? "http://127.0.0.1:" + c.HarnessPort + "/" : ((string)body["url"] ?? "about:blank");
+                string id = inst.CreateTarget(url);
+                var r = new JsonObject { ["targetId"] = id };
+                if (harness) c.HarnessTargets.TryAdd(id, 0);
+                else r["sessionId"] = Register(c, id, "host").SessionId;
+                try { inst.Activate(id); } catch (BrokerError) { }
+                Json(ctx, 200, r);
+                return 200;
+            }
+            if (path.StartsWith("/v1/admin/containers/", StringComparison.Ordinal) && method == "DELETE")
+            {
+                ContainerState c;
+                if (containers.TryGetValue(path.Substring("/v1/admin/containers/".Length), out c)) Forget(c);
+                Json(ctx, 200, new JsonObject { ["forgotten"] = c != null });
+                return 200;
+            }
+            if (path == "/v1/admin/shutdown" && method == "POST")
+            {
+                Json(ctx, 200, new JsonObject { ["ok"] = true });
+                stopping.Set();
+                return 200;
+            }
+            throw new BrokerError(404, "not-found", method + " " + path);
+        }
+
+        // ------------------------------------------------------------------------- cdp --
+
+        async Task<int> Cdp(HttpListenerContext ctx, string name, string path, string host)
+        {
+            RequireUsable();
+            var c = Container(name, false);
+            var inst = InstanceFor(c);
+            string prefix = "/cdp/" + name, rest = path.Substring(prefix.Length);
+            string publicPrefix = host + prefix;
+
+            if (rest == "/json/version" || rest == "/json/version/")
+            {
+                string body = await Http.GetStringAsync("http://127.0.0.1:" + inst.EdgePort + "/json/version");
+                Json(ctx, 200, JsonNode.Parse(Rewrite(body, inst.EdgePort, publicPrefix)));
+                return 200;
+            }
+            if (rest == "/json" || rest == "/json/" || rest == "/json/list" || rest == "/json/list/")
+            {
+                var all = JsonNode.Parse(await Http.GetStringAsync("http://127.0.0.1:" + inst.EdgePort + "/json/list")) as JsonArray;
+                var keep = new JsonArray();
+                foreach (var t in all.ToList())
+                    if (c.Allowed.ContainsKey((string)t["id"] ?? "")) keep.Add(JsonNode.Parse(Rewrite(t.ToJsonString(), inst.EdgePort, publicPrefix)));
+                Json(ctx, 200, keep);
+                return 200;
+            }
+            if (rest.StartsWith("/json", StringComparison.Ordinal))
+                throw new BrokerError(403, "not-proxied", "only /json/version and /json/list are available; open and close tabs through CDP or /v1/sessions");
+
+            if (rest.StartsWith("/devtools/browser/", StringComparison.Ordinal) || rest.StartsWith("/devtools/page/", StringComparison.Ordinal))
+            {
+                bool browserLevel = rest.StartsWith("/devtools/browser/", StringComparison.Ordinal);
+                if (!browserLevel && !c.Allowed.ContainsKey(rest.Substring("/devtools/page/".Length)))
+                    throw new BrokerError(403, "hidden-target", "that page is not one of this container's tabs");
+                if (!ctx.Request.IsWebSocketRequest) throw new BrokerError(400, "websocket-required", "CDP endpoints need a WebSocket upgrade");
+                await Pump(ctx, c, "ws://127.0.0.1:" + inst.EdgePort + rest, browserLevel);
+                return 101;
+            }
+            throw new BrokerError(404, "not-found", path);
+        }
+
+        static string Rewrite(string body, int edgePort, string publicPrefix)
+        {
+            return body.Replace("ws://127.0.0.1:" + edgePort + "/", "ws://" + publicPrefix + "/")
+                       .Replace("127.0.0.1:" + edgePort + "/devtools", publicPrefix + "/devtools");
+        }
+
+        async Task Pump(HttpListenerContext ctx, ContainerState c, string upstream, bool filtered)
+        {
+            var edge = new ClientWebSocket();
+            edge.Options.KeepAliveInterval = TimeSpan.Zero;
+            try { await edge.ConnectAsync(new Uri(upstream), CancellationToken.None); }
+            catch (Exception e) { throw new BrokerError(502, "upstream", "browser refused the CDP connection: " + e.Message); }
+            var wsCtx = await ctx.AcceptWebSocketAsync(null, 1 << 16, TimeSpan.FromSeconds(30));
+            var client = wsCtx.WebSocket;
+            var clientGate = new SemaphoreSlim(1, 1); var edgeGate = new SemaphoreSlim(1, 1);
+            var filter = filtered ? new TargetFilter(c.Allowed, id => Register(c, id, "agent")) : null;
+
+            Func<List<Outgoing>, Task> send = async outs =>
+            {
+                foreach (var m in outs)
+                {
+                    var ws = m.To == Dest.Client ? (WebSocket)client : edge;
+                    var g = m.To == Dest.Client ? clientGate : edgeGate;
+                    await g.WaitAsync();
+                    try { await ws.SendAsync(new ArraySegment<byte>(m.Data), WebSocketMessageType.Text, true, CancellationToken.None); }
+                    finally { g.Release(); }
+                }
+            };
+            var up = ReadMessages(client, data => send(filter != null ? filter.FromClient(data) : new List<Outgoing> { new Outgoing(Dest.Edge, data) }));
+            var down = ReadMessages(edge, data => send(filter != null ? filter.FromEdge(data) : new List<Outgoing> { new Outgoing(Dest.Client, data) }));
+            await Task.WhenAny(up, down);
+            try { edge.Abort(); } catch (Exception) { }
+            try { client.Abort(); } catch (Exception) { }
+        }
+
+        static async Task ReadMessages(WebSocket from, Func<byte[], Task> onMessage)
+        {
+            var buf = new byte[1 << 16];
+            var ms = new MemoryStream();
+            try
+            {
+                while (from.State == WebSocketState.Open)
+                {
+                    var r = await from.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None);
+                    if (r.MessageType == WebSocketMessageType.Close) return;
+                    ms.Write(buf, 0, r.Count);
+                    if (!r.EndOfMessage) continue;
+                    var data = ms.ToArray();
+                    ms.SetLength(0);
+                    await onMessage(data);
+                }
+            }
+            catch (WebSocketException) { }
+            catch (OperationCanceledException) { }
+        }
+    }
+}
