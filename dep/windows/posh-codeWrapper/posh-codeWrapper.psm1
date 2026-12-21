@@ -1146,34 +1146,56 @@ function Wait-CoderHealthy {
 }
 
 # ------------------------------------------------------------ auth watcher --
-function Start-CoderAuthWatch {
-    param([string]$Name, [int]$Port, [int]$TimeoutSec = 900)
-
-    if (-not (Get-Module -ListAvailable ThreadJob) -and -not (Get-Command Start-ThreadJob -ErrorAction SilentlyContinue)) {
-        Write-Verbose 'ThreadJob unavailable; auto-forward disabled (use: coder forward <port>)'
-        return $null
-    }
-    Start-ThreadJob -Name "coder-authwatch-$Name" -ArgumentList $Name,$Port,$script:SshExe,$script:KeyPath,$script:KnownHosts,$TimeoutSec -ScriptBlock {
-        param($Name,$Port,$Ssh,$Key,$KnownHosts,$TimeoutSec)
-        $seen = @{}
-        docker exec $Name sh -c 'rm -f /run/coder/authport' 2>$null | Out-Null
-        for ($i = 0; $i -lt $TimeoutSec; $i++) {
-            $p = docker exec $Name sh -c 'cat /run/coder/authport 2>/dev/null' 2>$null
-            $p = "$p".Trim()
-            if ($p -match '^\d+$' -and -not $seen.ContainsKey($p)) {
-                $seen[$p] = $true
-                Start-Process -FilePath $Ssh -WindowStyle Hidden -ArgumentList @(
+# pa/pac sign-in opens a browser callback on a port chosen at random;
+# coder-browser in the image writes it to /run/coder/authport, and this
+# forwards it. It watches for as long as the container runs: a sign-in can
+# come hours into a session, and a watcher that had already given up left its
+# redirect on a port nothing on the host listened on. The loop ends when
+# docker exec has failed $GonePolls polls in a row, which is what a stopped or
+# removed container looks like (the cat cannot fail, so only docker can), or
+# when Stop-Job ends it with the session. A port reported again is forwarded
+# again only when its tunnel has exited, so a second sign-in that draws the
+# same port still gets one. $MaxPolls and $IntervalMs exist for test.ps1.
+$script:AuthWatchLoop = {
+    param($Name, $Port, $Ssh, $Key, $KnownHosts, [int]$MaxPolls = 0, [int]$GonePolls = 30, [int]$IntervalMs = 1000)
+    $tunnels = @{}
+    $miss = 0
+    docker exec $Name sh -c 'rm -f /run/coder/authport' 2>$null | Out-Null
+    for ($i = 0; $MaxPolls -le 0 -or $i -lt $MaxPolls; $i++) {
+        $p = docker exec $Name sh -c 'cat /run/coder/authport 2>/dev/null; exit 0' 2>$null
+        if ($LASTEXITCODE -eq 0) { $miss = 0 }
+        else {
+            $miss++
+            if ($miss -ge $GonePolls) { break }
+            $p = ''
+        }
+        $p = "$p".Trim()
+        if ($p -match '^\d+$') {
+            $t = $tunnels[$p]
+            if (-not $t -or $t.HasExited) {
+                $tunnels[$p] = Start-Process -PassThru -FilePath $Ssh -WindowStyle Hidden -ArgumentList @(
                     '-p',"$Port",'-i',$Key,'-N',
                     '-o','StrictHostKeyChecking=accept-new',
                     '-o',"UserKnownHostsFile=$KnownHosts",
                     '-o','ExitOnForwardFailure=yes',
                     '-L',"${p}:localhost:${p}",
                     'coder@127.0.0.1')
-                docker exec $Name sh -c 'rm -f /run/coder/authport' 2>$null | Out-Null
             }
-            Start-Sleep -Seconds 1
+            docker exec $Name sh -c 'rm -f /run/coder/authport' 2>$null | Out-Null
         }
+        if ($IntervalMs -gt 0) { Start-Sleep -Milliseconds $IntervalMs }
     }
+}
+
+function Start-CoderAuthWatch {
+    param([string]$Name, [int]$Port)
+
+    if (-not (Get-Module -ListAvailable ThreadJob) -and -not (Get-Command Start-ThreadJob -ErrorAction SilentlyContinue)) {
+        Write-Verbose 'ThreadJob unavailable; auto-forward disabled (use: coder forward <port>)'
+        return $null
+    }
+    Start-ThreadJob -Name "coder-authwatch-$Name" -ScriptBlock $script:AuthWatchLoop `
+        -ArgumentList $Name,$Port,$script:SshExe,$script:KeyPath,$script:KnownHosts
 }
 
 # ------------------------------------------------------------------- root --

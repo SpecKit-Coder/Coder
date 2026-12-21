@@ -895,27 +895,48 @@ wait_healthy() { # name [timeout]
 #                   the session for keystrokes.
 #   LogLevel=ERROR  plus stderr to authwatch.log, so a failed bind is written
 #   2>>log          to a file instead of over the top of a TUI.
-auth_watch_loop() { # name port seconds
-    local name="$1" port="$2" n="${3:-900}" seen=' ' p i=0
+#
+# It watches for as long as the container runs: a sign-in can come hours into
+# a session, and a watcher that had already given up left its redirect on a
+# port nothing on the host listened on. The loop ends when docker exec has
+# failed AUTHWATCH_GONE polls in a row, which is what a stopped or removed
+# container looks like (the cat cannot fail, so only docker can), or when it
+# is stopped with the session. A port reported again is forwarded again only
+# when its tunnel has exited, so a second sign-in that draws the same port
+# still gets one. tunnels holds " port:pid " pairs - bash 3.2 has no
+# associative arrays. max-polls exists for the checks.
+AUTHWATCH_GONE=30
+auth_watch_loop() { # name port [max-polls, 0 = until the container goes]
+    local name="$1" port="$2" n="${3:-0}" tunnels=' ' p pid i=0 miss=0
     docker exec "$name" sh -c 'rm -f /run/coder/authport' </dev/null >/dev/null 2>&1 || true
-    while [ "$i" -lt "$n" ]; do
-        p="$(docker exec "$name" sh -c 'cat /run/coder/authport 2>/dev/null' </dev/null 2>/dev/null)" || p=''
+    while [ "$n" -le 0 ] || [ "$i" -lt "$n" ]; do
+        if p="$(docker exec "$name" sh -c 'cat /run/coder/authport 2>/dev/null; exit 0' </dev/null 2>/dev/null)"; then
+            miss=0
+        else
+            miss=$((miss + 1))
+            [ "$miss" -ge "$AUTHWATCH_GONE" ] && return 0
+            p=''
+        fi
         p="$(printf '%s' "$p" | tr -d '[:space:]')"
         case "$p" in
             ''|*[!0-9]*) ;;
-            *)  case "$seen" in
-                    *" $p "*) ;;
-                    *)  seen="$seen$p "
-                        ssh -n -N -p "$port" -i "$SSH_KEY" \
-                            -o StrictHostKeyChecking=accept-new \
-                            -o "UserKnownHostsFile=$KNOWN_HOSTS" \
-                            -o ExitOnForwardFailure=yes \
-                            -o LogLevel=ERROR \
-                            -L "$p:localhost:$p" coder@127.0.0.1 \
-                            </dev/null >/dev/null 2>>"$AUTHWATCH_LOG" &
-                        docker exec "$name" sh -c 'rm -f /run/coder/authport' </dev/null >/dev/null 2>&1 || true
-                        ;;
-                esac ;;
+            *)  pid=''
+                case "$tunnels" in
+                    *" $p:"*) pid="${tunnels##* $p:}"; pid="${pid%% *}" ;;
+                esac
+                if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+                    ssh -n -N -p "$port" -i "$SSH_KEY" \
+                        -o StrictHostKeyChecking=accept-new \
+                        -o "UserKnownHostsFile=$KNOWN_HOSTS" \
+                        -o ExitOnForwardFailure=yes \
+                        -o LogLevel=ERROR \
+                        -L "$p:localhost:$p" coder@127.0.0.1 \
+                        </dev/null >/dev/null 2>>"$AUTHWATCH_LOG" &
+                    if [ -n "$pid" ]; then tunnels="${tunnels/ $p:$pid / }"; fi
+                    tunnels="$tunnels$p:$! "
+                fi
+                docker exec "$name" sh -c 'rm -f /run/coder/authport' </dev/null >/dev/null 2>&1 || true
+                ;;
         esac
         sleep 1
         i=$((i + 1))
@@ -927,7 +948,7 @@ auth_watch_loop() { # name port seconds
 # the Windows ThreadJob does inside a pwsh session that stays open.
 start_auth_watch() { # name port
     ensure_state_dir
-    ( trap '' HUP; trap - EXIT; auth_watch_loop "$1" "$2" 900 ) </dev/null >/dev/null 2>>"$AUTHWATCH_LOG" &
+    ( trap '' HUP; trap - EXIT; auth_watch_loop "$1" "$2" ) </dev/null >/dev/null 2>>"$AUTHWATCH_LOG" &
     WATCH_PID=$!
 }
 
