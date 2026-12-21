@@ -109,6 +109,11 @@ agent_mounts_at() { # level
 # mounts <folder>/coder.
 VISION_MOUNT='vision:/data/vision'
 
+# posh-codeWrapper.psm1: $script:HarnessMount, in the VISION_MOUNT spelling.
+# cdh's state dir (DSH_HOME): personal settings, so one host folder is shared
+# by every container and every harness level.
+HARNESS_MOUNT='cdh:/home/coder/.config/cdh'
+
 # posh-codeWrapper.psm1: Invoke-Coder's ValidateSet. '' is the bare `coder`.
 COMMANDS=('' ssh start up stop restart pull rebuild status list exec pwsh
           logs forward url vision doctor clean)
@@ -825,6 +830,9 @@ new_container() { # port public-key isolate(0|1) vision-port harness-port
     v="$VISION_MOUNT"
     mkdir -p "$AGENT_HOME/${v%%:*}/$KEY_NAME"
     a+=(--volume "$AGENT_HOME/${v%%:*}/$KEY_NAME:${v#*:}")
+    v="$HARNESS_MOUNT"
+    mkdir -p "$AGENT_HOME/${v%%:*}"
+    a+=(--volume "$AGENT_HOME/${v%%:*}:${v#*:}")
 
     # The ONLY moment a container's settings are decided - show_env_drift says
     # so out loud for every container created before the current .env.

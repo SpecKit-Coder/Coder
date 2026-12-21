@@ -134,7 +134,7 @@ if [ -f "$module" ]; then
 
     for pair in 'SecretVarPattern:SECRET_VAR_RE' 'PortBase:PORT_BASE' 'PortSpan:PORT_SPAN' \
                 'VisionPortBase:VISION_PORT_BASE' 'VisionPortSpan:VISION_PORT_SPAN' \
-                'VisionMount:VISION_MOUNT' 'RootMarker:ROOT_MARKER' 'DefaultImage:IMAGE_REPO_DEFAULT' \
+                'VisionMount:VISION_MOUNT' 'HarnessMount:HARNESS_MOUNT' 'RootMarker:ROOT_MARKER' 'DefaultImage:IMAGE_REPO_DEFAULT' \
                 'DefaultImageTag:IMAGE_TAG_DEFAULT' 'LegacyImageRepo:LEGACY_IMAGE_REPO'; do
         check
         want="$(sed -n "s/^\\\$script:${pair%%:*} *= *'\{0,1\}\([^' ]*\)'\{0,1\} *\$/\1/p" "$module" | head -n 1)"
@@ -311,7 +311,9 @@ want="$tmp/mount-home/.coder/cdx:/home/coder/.codex
 $tmp/mount-home/.coder/agents:/home/coder/.agents
 $tmp/mount-home/.coder/cop:/home/coder/.copilot
 $tmp/mount-home/.coder/vision/n:/data/vision
+$tmp/mount-home/.coder/cdh:/home/coder/.config/cdh
 agents
+cdh
 cdx
 cop
 vision"
@@ -327,7 +329,7 @@ got="$(env -i HOME="$tmp/mount-shuffled" PATH="$BASE_PATH" "$BASH_BIN" -c '
     DOTENV_LINES=CODER_AGENT_HARNESS=2
     AGENT_MOUNTS=(cld:4:/w cop:2:/x agents:1:/y)
     new_container 22000 key 0 24000 26000
-    grep -A1 -x -- --volume "$HOME/run.argv" | grep "/\.coder/" | grep -v /data/vision' "$driver" 2>&1)"
+    grep -A1 -x -- --volume "$HOME/run.argv" | grep "/\.coder/" | grep -v -e /data/vision -e /home/coder/.config/cdh' "$driver" 2>&1)"
 want="$tmp/mount-shuffled/.coder/cop:/x
 $tmp/mount-shuffled/.coder/agents:/y"
 [ "$got" = "$want" ] || bad "new_container mounts by position, not by the level tag: $(echo $got)"
