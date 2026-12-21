@@ -70,6 +70,7 @@ $moduleName = 'posh-codeWrapper'
 #                                    Test-CoderRoot -Strict), the compose file
 #                                    being the other way to start the image
 #   .env.example                     the template the per-user .env is seeded from
+#   browser-broker/                  the host browser broker, which the module starts
 $payload = @(
     @{ From = "dep/windows/$moduleName/$moduleName.psd1"; To = "$moduleName.psd1" }
     @{ From = "dep/windows/$moduleName/$moduleName.psm1"; To = "$moduleName.psm1" }
@@ -77,6 +78,9 @@ $payload = @(
     @{ From = 'docker-compose.yml';    To = 'docker-compose.yml' }
     @{ From = '.coder-root';           To = '.coder-root' }
     @{ From = '.env.example';          To = '.env.example' }
+    @{ From = 'dep/windows/browser-broker/coder-browser-broker.ps1'; To = 'browser-broker/coder-browser-broker.ps1' }
+    @{ From = 'dep/windows/browser-broker/BrokerCore.ps1';           To = 'browser-broker/BrokerCore.ps1' }
+    @{ From = 'dep/windows/browser-broker/CoderBrowserBroker.cs';    To = 'browser-broker/CoderBrowserBroker.cs' }
 )
 
 # The module's $script:InstallMarker. It is how an installed copy knows it is

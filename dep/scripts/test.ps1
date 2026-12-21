@@ -1236,6 +1236,273 @@ try {
         }
     }
 
+    # The host browser broker: tokens, request gate, CDP target filter, state
+    # file, and (where Edge or Chrome is installed) the broker itself against a
+    # real browser with a stub docker. Also runs on its own:
+    #   pwsh -NoProfile -File dep/scripts/broker-checks.ps1
+    Write-Host "`nbrowser broker" -ForegroundColor Cyan
+    . (Join-Path $PSScriptRoot 'broker-checks.ps1')
+
+    # The wrapper's side: settings, token delivery into containers, the hook in
+    # `coder start`, and the `coder browser` / `coder broker` commands. Module
+    # functions are reached through the module scope, like the .env helpers.
+    Write-Host "`nbrowser broker: wrapper" -ForegroundColor Cyan
+    $bm = Get-Module posh-codeWrapper
+    if (-not $bm) { Import-Module $manifest -Force; $bm = Get-Module posh-codeWrapper }
+
+    Test-Step 'wrapper: container tokens match the broker''s own derivation' {
+        $k = 'cd' * 32
+        $got = & $bm { param($m) Get-CoderBrokerToken -Master $m -Container 'coder-a-1' } $k
+        Assert-Equal ([CoderBroker.Tokens]::ForContainer($k, 'coder-a-1')) $got 'token'
+    }
+
+    Test-Step 'wrapper: CODER_BROWSER is auto, host or local; CODER_BROWSER_PROFILE is project or shared' {
+        $r = & $bm {
+            $saved = $env:CODER_BROWSER, $env:CODER_BROWSER_PROFILE
+            $env:CODER_BROWSER = $null; $env:CODER_BROWSER_PROFILE = $null
+            $try = { param($s) try { & $s } catch { "THREW:$($_.Exception.Message)" } }
+            try {
+                [pscustomobject]@{
+                    Default    = Get-CoderBrowserMode -DotEnv @{}
+                    Host       = Get-CoderBrowserMode -DotEnv @{ CODER_BROWSER = 'Host' }
+                    Local      = Get-CoderBrowserMode -DotEnv @{ CODER_BROWSER = 'local' }
+                    Bad        = & $try { Get-CoderBrowserMode -DotEnv @{ CODER_BROWSER = 'edge' } }
+                    Profile    = Get-CoderBrowserProfile -DotEnv @{}
+                    Shared     = Get-CoderBrowserProfile -DotEnv @{ CODER_BROWSER_PROFILE = 'Shared' }
+                    BadProfile = & $try { Get-CoderBrowserProfile -DotEnv @{ CODER_BROWSER_PROFILE = 'mine' } }
+                }
+            } finally { $env:CODER_BROWSER, $env:CODER_BROWSER_PROFILE = $saved }
+        }
+        Assert-Equal 'auto' $r.Default 'default'; Assert-Equal 'host' $r.Host 'host'; Assert-Equal 'local' $r.Local 'local'
+        Assert-True ($r.Bad -like 'THREW:*CODER_BROWSER*auto*host*local*') "bad value: $($r.Bad)"
+        Assert-Equal 'project' $r.Profile 'profile default'; Assert-Equal 'shared' $r.Shared 'shared'
+        Assert-True ($r.BadProfile -like 'THREW:*CODER_BROWSER_PROFILE*') "bad profile: $($r.BadProfile)"
+    }
+
+    Test-Step 'wrapper: CODER_BROWSER reaches containers; CODER_BROWSER_PROFILE stays on the host; both are documented' {
+        $pass = & $bm { $script:PassThroughVars }
+        Assert-True ($pass -contains 'CODER_BROWSER') 'CODER_BROWSER is not in PassThroughVars'
+        Assert-True ($pass -notcontains 'CODER_BROWSER_PROFILE') 'CODER_BROWSER_PROFILE is a host setting, not a container one'
+        Assert-True ((Get-Content -Raw (Join-Path $repo 'docker-compose.yml')) -match '(?m)^      CODER_BROWSER: "\$\{CODER_BROWSER:-\}"') 'docker-compose.yml does not pass CODER_BROWSER'
+        $example = Get-Content -Raw (Join-Path $repo '.env.example')
+        foreach ($v in 'CODER_BROWSER', 'CODER_BROWSER_PROFILE') {
+            Assert-True ($example -match "(?m)^#?\s*$v=") ".env.example does not document $v"
+        }
+    }
+
+    Test-Step 'wrapper: the token reaches the container on stdin, never in argv' {
+        $calls = & $bm {
+            $script:BkCalls = [System.Collections.Generic.List[object]]::new()
+            function script:docker { $script:BkCalls.Add([pscustomobject]@{ Args = @($args); Stdin = (@($input) -join "`n") }); Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global }
+            try {
+                Sync-CoderBrokerToken -Name 'coder-a-1' -State ([pscustomobject]@{ masterToken = 'ab' * 32; port = 19225 })
+                , $script:BkCalls.ToArray()
+            } finally { Remove-Item Function:\docker -ErrorAction SilentlyContinue; $global:LASTEXITCODE = 0; Remove-Variable BkCalls -Scope Script -ErrorAction SilentlyContinue }
+        }
+        Assert-Equal 1 @($calls).Count 'docker calls'
+        $c = $calls[0]; $tok = [CoderBroker.Tokens]::ForContainer('ab' * 32, 'coder-a-1')
+        Assert-Equal 'exec -i -u coder coder-a-1 sh -c' (($c.Args | Select-Object -First 7) -join ' ') 'docker argv'
+        Assert-True (-not ($c.Args -join ' ').Contains($tok)) 'the token is in argv'
+        $j = $c.Stdin | ConvertFrom-Json
+        Assert-Equal 'http://host.docker.internal:19225' $j.url 'url'; Assert-Equal 'coder-a-1' $j.container 'container'
+        Assert-Equal $tok $j.token 'token'; Assert-Equal 1 $j.version 'version'
+        Assert-True ($c.Args[-1] -like '*umask 077*broker.json.tmp*mv*/run/coder/broker.json*') "script: $($c.Args[-1])"
+        # The Harness's playwright server started at boot, before this file existed: browser-sync
+        # restarts it onto the broker. Only after a written file, and an older image without the
+        # command must not turn the sync into a failure.
+        Assert-True ($c.Args[-1] -like '*/run/coder/broker.json && *coder-harness-web browser-sync*') "browser-sync after the write: $($c.Args[-1])"
+        Assert-True ($c.Args[-1] -like '*browser-sync*; true*') "browser-sync cannot fail the sync: $($c.Args[-1])"
+    }
+
+    Test-Step 'wrapper: the start hook skips local, never fails, and syncs every container only when it started the broker' {
+        $r = & $bm {
+            $origStart = (Get-Item Function:\Start-CoderBrowserBroker).ScriptBlock
+            $origSync = (Get-Item Function:\Sync-CoderBrokerToken).ScriptBlock
+            $script:BkLog = [System.Collections.Generic.List[string]]::new()
+            function script:Sync-CoderBrokerToken { param($Name, $State) $script:BkLog.Add("sync $Name") }
+            function script:docker { if ("$args" -like 'ps *') { 'coder-a-1'; 'coder-b-1' }; Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global }
+            $run = { param($Behaviour, $DotEnv)
+                $script:BkBehaviour = $Behaviour; $script:BkLog.Clear()
+                function script:Start-CoderBrowserBroker { param($DotEnv)
+                    $script:BkLog.Add('start')
+                    if ($script:BkBehaviour -eq 'throws') { throw 'pwsh went missing' }
+                    [pscustomobject]@{ Started = ($script:BkBehaviour -eq 'started'); State = [pscustomobject]@{ masterToken = 'x'; port = 1 }; Health = [pscustomobject]@{ ok = $true } }
+                }
+                $out = try { (Connect-CoderBrowserBroker -Name 'coder-b-1' -DotEnv $DotEnv 6>&1 | Out-String) } catch { "THREW:$($_.Exception.Message)" }
+                [pscustomobject]@{ Out = $out; Log = ($script:BkLog -join ',') }
+            }
+            try {
+                [pscustomobject]@{
+                    Local   = & $run 'running' @{ CODER_BROWSER = 'local' }
+                    Throws  = & $run 'throws' @{}
+                    Started = & $run 'started' @{}
+                    Running = & $run 'running' @{}
+                }
+            } finally {
+                Set-Item Function:\script:Start-CoderBrowserBroker $origStart
+                Set-Item Function:\script:Sync-CoderBrokerToken $origSync
+                Remove-Item Function:\docker -ErrorAction SilentlyContinue; $global:LASTEXITCODE = 0
+                Remove-Variable BkLog, BkBehaviour -Scope Script -ErrorAction SilentlyContinue
+            }
+        }
+        Assert-Equal '' $r.Local.Log 'CODER_BROWSER=local still touched the broker'
+        Assert-True ($r.Throws.Out -notlike 'THREW:*') "a broker failure was fatal: $($r.Throws.Out)"
+        Assert-True ($r.Throws.Out -like '*browser broker unavailable: pwsh went missing*local headless Chromium*') "message: $($r.Throws.Out)"
+        Assert-Equal 'start,sync coder-a-1,sync coder-b-1' $r.Started.Log 'a fresh broker did not sync every running container'
+        Assert-Equal 'start,sync coder-b-1' $r.Running.Log 'a running broker synced more than this container'
+    }
+
+    Test-Step 'wrapper: the harness line points at coder browser on Windows' {
+        $out = & $bm {
+            function script:docker { if ($args -contains 'inspect') { 'CODER_HOST_OS=windows' }; Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global }
+            # A module function replaced for the step is put back, never removed.
+            $orig = (Get-Item Function:\Get-CoderHarnessWebUrl).ScriptBlock
+            function script:Get-CoderHarnessWebUrl { 'http://127.0.0.1:26123/?token=t' }
+            try { Show-CoderHarnessUrl -Name n -Port 26123 6>&1 | Out-String }
+            finally {
+                Set-Item Function:\script:Get-CoderHarnessWebUrl $orig
+                Remove-Item Function:\docker -ErrorAction SilentlyContinue; $global:LASTEXITCODE = 0
+            }
+        }
+        if ($IsWindows) { Assert-True ($out -like '*coder browser*debuggable Edge*') "no coder browser hint: $out" }
+        else { Assert-True ($out -notlike '*coder browser*') "a non-Windows host was offered coder browser: $out" }
+    }
+
+    Test-Step 'wrapper: coder broker refuses an unknown subcommand, and autostart writes and removes one Run value' {
+        $runKey = "HKCU:\Software\CoderTest-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+        try {
+            $r = & $bm { param($k)
+                $saved = $script:BrokerRunKey; $script:BrokerRunKey = $k
+                try {
+                    $bad = try { Invoke-Coder broker frobnicate; 'no throw' } catch { $_.Exception.Message }
+                    Invoke-Coder broker autostart on 6>$null
+                    $on = (Get-ItemProperty -Path $k -Name $script:BrokerRunValue -ErrorAction SilentlyContinue).($script:BrokerRunValue)
+                    Invoke-Coder broker autostart off 6>$null
+                    $off = (Test-Path $k) -and ((Get-Item -Path $k).GetValueNames() -contains $script:BrokerRunValue)
+                    [pscustomobject]@{ Bad = $bad; On = $on; Off = $off }
+                } finally { $script:BrokerRunKey = $saved }
+            } $runKey
+            Assert-True ($r.Bad -like '*usage: coder broker status|stop|start|rotate|autostart on|off*') "unknown subcommand: $($r.Bad)"
+            Assert-True ($r.On -like '*pwsh*-WindowStyle Hidden*Import-Module posh-codeWrapper*Invoke-Coder broker start*') "Run value: $($r.On)"
+            Assert-True (-not $r.Off) 'autostart off left the Run value'
+        } finally { Remove-Item $runKey -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    Test-Step 'wrapper: teardown is silent and quick with no broker' {
+        $ms = & $bm { param($d)
+            $saved = $script:BrokerStateDir; $script:BrokerStateDir = $d
+            try { (Measure-Command { Remove-CoderBrokerContainer -Name 'coder-a-1' }).TotalMilliseconds } finally { $script:BrokerStateDir = $saved }
+        } (Join-Path ([IO.Path]::GetTempPath()) "coder-nobroker-$([guid]::NewGuid().ToString('N'))")
+        Assert-True ($ms -lt 1000) "took $ms ms"
+    }
+
+    Test-Step 'wrapper: the broker script is found beside the module or in the checkout' {
+        $p = & $bm { Get-CoderBrokerScript }
+        Assert-Equal ([IO.Path]::GetFullPath((Join-Path $repo 'dep/windows/browser-broker/coder-browser-broker.ps1'))) ([IO.Path]::GetFullPath("$p")) 'script'
+    }
+
+    if (-not $IsWindows -or -not (Find-CoderBrowser)) {
+        Write-Host '  SKIP  live wrapper checks (not Windows, or no Edge or Chrome)' -ForegroundColor Yellow
+    } else {
+        $wRoot = Join-Path ([IO.Path]::GetTempPath()) "coder-wrap-live-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+        $wState = Join-Path $wRoot 'state'; $wStub = New-StubDocker (Join-Path $wRoot 'stub')
+        $wProject = New-Item -ItemType Directory -Force (Join-Path $wRoot 'project')
+        $wKey = Get-CoderKey -Path $wProject.FullName
+        Set-StubContainer (Join-Path $wRoot 'stub') $wKey.Name $wKey.Hash 3994
+        # Module-scope setup: a scratch broker folder, the stub docker for the
+        # broker's own lookups, and a docker function standing in for the
+        # wrapper's calls (status, ps, and the token exec, which it records).
+        & $bm { param($d, $s, $n)
+            $script:BkSaved = @{ Dir = $script:BrokerStateDir; Docker = $script:BrokerDockerPath; Port = $script:BrokerPort }
+            $script:BrokerStateDir = $d; $script:BrokerDockerPath = $s; $script:BrokerPort = 19300
+            $script:BkName = $n; $script:BkExec = [System.Collections.Generic.List[string]]::new()
+            function script:docker {
+                Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
+                if ($args[0] -eq 'inspect') { 'running' }
+                elseif ($args[0] -eq 'ps') { $script:BkName }
+                elseif ($args[0] -eq 'exec') { $script:BkExec.Add("$($args[4]) $(@($input) -join '')") }
+            }
+        } $wState $wStub $wKey.Name
+        $brokerOf = { Get-Content (Join-Path $wState 'broker.json') -Raw | ConvertFrom-Json }
+        try {
+            Test-Step 'wrapper live: the first start launches a detached broker, the second finds it' {
+                $a = & $bm { Start-CoderBrowserBroker -DotEnv @{} }
+                Assert-True $a.Started 'first call did not start a broker'
+                Assert-True $a.Health.ok "health: $($a.Health | ConvertTo-Json -Compress)"
+                $b = & $bm { Start-CoderBrowserBroker -DotEnv @{} }
+                Assert-True (-not $b.Started) 'second call started another broker'
+                Assert-Equal $a.State.pid $b.State.pid 'pid'
+                $parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$($a.State.pid)").ParentProcessId
+                Assert-Equal 'WmiPrvSE' (Get-Process -Id $parent -ErrorAction SilentlyContinue).ProcessName 'parent'
+            }
+
+            Test-Step 'wrapper live: coder browser syncs the token and opens the harness tab in the project''s Edge' {
+                & $bm { $script:BkExec.Clear() }
+                & $bm { param($p) Invoke-Coder browser -Path $p 6>$null } $wProject.FullName
+                $synced = & $bm { $script:BkExec.ToArray() }
+                Assert-True (@($synced | Where-Object { $_ -like "$($wKey.Name) *""token""*" }).Count -ge 1) "no token sync: $($synced -join ' | ')"
+                $s = & $brokerOf
+                $st = Invoke-RestMethod "http://127.0.0.1:$($s.port)/v1/admin/status" -Headers @{ Authorization = "Bearer $($s.masterToken)" }
+                $c = $st.containers | Where-Object name -eq $wKey.Name
+                Assert-Equal 1 @($c.harnessTargets).Count 'harness tabs'
+                Assert-Equal $wKey.Hash (@($st.instances.key) -join ',') 'Edge instance'
+            }
+
+            Test-Step 'wrapper live: coder broker status reports the running broker' {
+                $o = & $bm { Invoke-Coder broker status }
+                Assert-True $o.Running 'not running'; Assert-Equal (& $brokerOf).port $o.Port 'port'
+                Assert-Equal 1 @($o.Instances).Count 'instances'
+            }
+
+            Test-Step 'wrapper live: teardown forgets a container''s sessions' {
+                $s = & $brokerOf
+                $h = @{ Authorization = "Bearer $($s.masterToken)" }
+                $null = Invoke-RestMethod "http://127.0.0.1:$($s.port)/v1/admin/open" -Method POST -Headers $h -ContentType 'application/json' -Body (@{ container = $wKey.Name; url = 'about:blank' } | ConvertTo-Json)
+                & $bm { param($n) Remove-CoderBrokerContainer -Name $n } $wKey.Name
+                $st = Invoke-RestMethod "http://127.0.0.1:$($s.port)/v1/admin/status" -Headers $h
+                Assert-Equal 0 @(($st.containers | Where-Object name -eq $wKey.Name).sessions).Count 'sessions left'
+            }
+
+            Test-Step 'wrapper live: coder broker rotate replaces the token, restarts, and re-syncs running containers' {
+                $before = & $brokerOf
+                & $bm { $script:BkExec.Clear() }
+                & $bm { Invoke-Coder broker rotate 6>$null }
+                $after = & $brokerOf
+                Assert-True ($after.masterToken -ne $before.masterToken) 'token unchanged'
+                Assert-True ($after.pid -ne $before.pid) 'broker not restarted'
+                Assert-True (-not (Get-Process -Id $before.pid -ErrorAction SilentlyContinue)) 'old broker still running'
+                $tok = [CoderBroker.Tokens]::ForContainer($after.masterToken, $wKey.Name)
+                Assert-True (@(& $bm { $script:BkExec.ToArray() }) -match [regex]::Escape($tok)).Count 'running container not re-synced with the new token'
+            }
+
+            Test-Step 'wrapper live: coder broker stop ends the broker and its Edge' {
+                $s = & $brokerOf
+                $h = @{ Authorization = "Bearer $($s.masterToken)" }
+                # A broker that was just restarted has no Edge yet; it starts one on demand.
+                $null = Invoke-RestMethod "http://127.0.0.1:$($s.port)/v1/admin/open" -Method POST -Headers $h -ContentType 'application/json' -Body (@{ container = $wKey.Name; url = 'about:blank' } | ConvertTo-Json)
+                $edge = @((Invoke-RestMethod "http://127.0.0.1:$($s.port)/v1/admin/status" -Headers $h).instances | ForEach-Object pid)
+                Assert-True ($edge.Count -ge 1) 'no Edge instance to watch close'
+                & $bm { Invoke-Coder broker stop 6>$null }
+                Start-Sleep -Seconds 3
+                Assert-True (-not (Get-Process -Id $s.pid -ErrorAction SilentlyContinue)) 'broker still running'
+                foreach ($p in $edge) { Assert-True (-not (Get-Process -Id $p -ErrorAction SilentlyContinue)) "Edge $p still running" }
+                $o = & $bm { Invoke-Coder broker status }
+                Assert-True (-not $o.Running) 'status still says running'
+            }
+        } finally {
+            & $bm {
+                Remove-Item Function:\docker -ErrorAction SilentlyContinue; $global:LASTEXITCODE = 0
+                $script:BrokerStateDir = $script:BkSaved.Dir; $script:BrokerDockerPath = $script:BkSaved.Docker; $script:BrokerPort = $script:BkSaved.Port
+                Remove-Variable BkSaved, BkName, BkExec -Scope Script -ErrorAction SilentlyContinue
+            }
+            $left = try { (& $brokerOf).pid } catch { $null }
+            if ($left) { Stop-Process -Id $left -Force -ErrorAction SilentlyContinue }
+            Stop-LiveBrowsers -ProfileRoot $wRoot
+            Start-Sleep -Milliseconds 500
+            Remove-Item $wRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     Test-Step 'PSScriptAnalyzer is clean' {
         if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
             Write-Host '        (PSScriptAnalyzer not installed - skipped)' -ForegroundColor DarkGray
@@ -1343,7 +1610,9 @@ try {
             $got = @(Get-ChildItem -LiteralPath $root -Recurse -Force -File |
                      ForEach-Object { [IO.Path]::GetRelativePath($root, $_.FullName) -replace '\\', '/' } | Sort-Object)
             $want = @('.coder-install.json', '.coder-root', '.env.example', 'docker-compose.yml',
-                      'posh-codeWrapper.format.ps1xml', 'posh-codeWrapper.psd1', 'posh-codeWrapper.psm1') | Sort-Object
+                      'posh-codeWrapper.format.ps1xml', 'posh-codeWrapper.psd1', 'posh-codeWrapper.psm1',
+                      'browser-broker/BrokerCore.ps1', 'browser-broker/CoderBrowserBroker.cs',
+                      'browser-broker/coder-browser-broker.ps1') | Sort-Object
             if (($got -join '|') -ne ($want -join '|')) {
                 throw "the install holds: $($got -join ', '); expected exactly: $($want -join ', ')"
             }
@@ -1358,6 +1627,11 @@ try {
             }
             if ($src -match 'MEASURED|coder rebuild|build context') { throw 'install-windows.ps1 still describes the build payload' }
             if ("$said" -notlike '*coder pull*') { throw "the post-install text does not mention coder pull: $said" }
+            foreach ($f in 'BrokerCore.ps1', 'CoderBrowserBroker.cs', 'coder-browser-broker.ps1') {
+                if ((Get-FileHash -LiteralPath (Join-Path $root "browser-broker/$f")).Hash -ne (Get-FileHash -LiteralPath (Join-Path $repo "dep/windows/browser-broker/$f")).Hash) {
+                    throw "the installed browser-broker/$f is not a copy of the checkout's"
+                }
+            }
 
             # Seeded from the checkout's .env when there is one, else the
             # example. Compared by hash, so no value is ever printed.
