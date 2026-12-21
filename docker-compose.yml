@@ -58,6 +58,8 @@ services:
       # Vision's data, one folder per project. The wrappers name it after the
       # container; compose has the one container, so the folder is `coder`.
       - ~/.coder/vision/coder:/data/vision
+      # cdh's personal settings, one folder shared by every project.
+      - ~/.coder/cdh:/home/coder/.config/cdh
     shm_size: 1gb
     init: true
     stop_grace_period: 30s

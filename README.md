@@ -223,6 +223,12 @@ Each agent CLI's own config folder is a folder on your machine, mounted 1:1 at t
 
 There are no symlinks in between; `CODEX_HOME`, `COPILOT_HOME` and `CLAUDE_CONFIG_DIR` name the same paths so every kind of session lands in the mount. At every boot the container makes everything in these folders owned by its `coder` user, with folders and executable files at `0755` and other files at `0644`, so you can edit them from either side. Docker Desktop's Windows mounts ignore ownership and modes and show everything as `0777`, so nothing is changed there. A container created before the Claude Code folder moved from `~/.cld` to `~/.claude` keeps the old mount until `coder clean; coder start`.
 
+### Where cdh keeps its settings
+
+cdh's personal settings live on your machine as well: `~/.coder/cdh` (`%USERPROFILE%\.coder\cdh` on Windows) is mounted at `/home/coder/.config/cdh`, the folder `DSH_HOME` names. One folder is shared by every project and every agent level, and it gets the same ownership and modes at boot as the agent folders. `coder clean`, `killcoder` and `nukecoder` all keep it.
+
+A container created before this mount existed keeps its cdh settings in the `coder-config` volume until `coder clean; coder start`. To carry them over, copy them out first, while the old container still exists: `docker cp <container name>:/home/coder/.config/cdh/. ~/.coder/cdh/`.
+
 ### Where Vision keeps its data
 
 Each container runs Vision, and Vision's database lives on your machine rather than inside the container: `~/.coder/vision/<container name>` (`%USERPROFILE%\.coder\vision\<container name>` on Windows) is mounted at `/data/vision`. There is one folder per project, and `coder status` prints the container name. Because it is on your machine, it is still there after `coder clean; coder start`. `coder clean`, `killcoder` and `nukecoder` all keep it, the same as your agent settings.

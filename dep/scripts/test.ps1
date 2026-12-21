@@ -529,17 +529,18 @@ try {
         } finally { $env:CODER_HEALTH_TIMEOUT = $saved }
     }
 
-    Test-Step 'the agent and Vision mounts agree with docker-compose.yml' {
-        # Compose cannot read $script:AgentMounts or $script:VisionMount, so it
+    Test-Step 'the agent, Vision and cdh mounts agree with docker-compose.yml' {
+        # Compose cannot read $script:AgentMounts, $script:VisionMount or $script:HarnessMount, so it
         # lists the same host folders itself, the Vision one for its single
         # container (`coder`); a path changed on one side silently splits the state.
         $m = Get-Module posh-codeWrapper
         $declared = & $m {
             $folder, $container = $script:VisionMount -split ':', 2
+            $hFolder, $hContainer = $script:HarnessMount -split ':', 2
             @($script:AgentMounts.GetEnumerator() | ForEach-Object {
                 $level, $path = $_.Value -split ':', 2
                 "~/.coder/$($_.Key):$path # level $level"
-            }) + "~/.coder/$folder/coder:$container"
+            }) + "~/.coder/$folder/coder:$container" + "~/.coder/$($hFolder):$hContainer"
         }
         $compose = @([regex]::Matches((Get-Content ./docker-compose.yml -Raw), '(?m)^\s+-\s+(~/\.coder/\S+)(\s+# level \d)?\s*$') |
                      ForEach-Object { ($_.Groups[1].Value + ($_.Groups[2].Value -replace '\s+', ' ')) })
@@ -615,6 +616,8 @@ try {
                     New-CoderContainer -Key $key -Port 22123 -VisionPort 24123 -PublicKey 'k' -DotEnv @{ CODER_AGENT_HARNESS = '1' }
                     $out.VisionMount = Get-CoderVisionMount -Key $key
                     $out.VisionMountMade = Test-Path -LiteralPath $out.VisionMount.Host -PathType Container
+                    $out.HarnessMount = Get-CoderHarnessMount
+                    $out.HarnessMountMade = Test-Path -LiteralPath $out.HarnessMount.Host -PathType Container
                     $argv = $script:CoderTestArgv
                     $out.Pairs = @(for ($i = 0; $i -lt $argv.Count - 1; $i++) {
                         if ("$($argv[$i])" -like '--*') { "$($argv[$i]) $($argv[$i + 1])" } })
@@ -667,6 +670,13 @@ try {
         }
         if (-not $r.VisionMountMade) { throw "New-CoderContainer did not create $($vm.Host) before docker run" }
         if ($r.Pairs -notcontains "--volume $($vm.Host):/data/vision") { throw "New-CoderContainer does not mount $($vm.Host) at /data/vision" }
+        $hm = $r.HarnessMount
+        if ($hm.Container -ne '/home/coder/.config/cdh') { throw "cdh's settings mount at '$($hm.Container)'" }
+        if ((Split-Path $hm.Host -Leaf) -ne 'cdh' -or (Split-Path (Split-Path $hm.Host -Parent) -Leaf) -ne '.coder') {
+            throw "cdh's settings folder is '$($hm.Host)', expected cdh under the agent home"
+        }
+        if (-not $r.HarnessMountMade) { throw "New-CoderContainer did not create $($hm.Host) before docker run" }
+        if ($r.Pairs -notcontains "--volume $($hm.Host):/home/coder/.config/cdh") { throw "New-CoderContainer does not mount $($hm.Host) at /home/coder/.config/cdh" }
         if ($r.Printed -notlike '*Vision: http://localhost:24999*') { throw "coder vision printed '$($r.Printed)'" }
         if ($r.Opened -ne 'http://localhost:24999') { throw "coder vision opened '$($r.Opened)'" }
         if ($r.Status -ne 'http://localhost:24999') { throw "coder status reports Vision as '$($r.Status)'" }

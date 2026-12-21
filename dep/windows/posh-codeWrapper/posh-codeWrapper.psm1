@@ -170,6 +170,11 @@ $script:AgentMounts = [ordered]@{
 # <folder>/coder. dep/linux/bin/coder and dep/macos/bin/coder keep the same value as VISION_MOUNT.
 $script:VisionMount = 'vision:/data/vision'
 
+# cdh's state dir (DSH_HOME), in the VisionMount spelling: <folder under $script:AgentHome>:path.
+# Personal settings, so one host folder is shared by every container and every harness level.
+# dep/linux/bin/coder and dep/macos/bin/coder keep the same value as HARNESS_MOUNT.
+$script:HarnessMount = 'cdh:/home/coder/.config/cdh'
+
 function ConvertFrom-CoderDotEnv {
     <#
     .SYNOPSIS
@@ -441,6 +446,17 @@ function Get-CoderVisionMount {
 
     $folder, $container = $script:VisionMount -split ':', 2
     [pscustomobject]@{ Host = (Join-Path (Join-Path $AgentHome $folder) $Key.Name); Container = $container }
+}
+
+function Get-CoderHarnessMount {
+    <#
+    .SYNOPSIS
+        The host:container bind mount of cdh's settings, shared by every project.
+    #>
+    param([string]$AgentHome = $script:AgentHome)
+
+    $folder, $container = $script:HarnessMount -split ':', 2
+    [pscustomobject]@{ Host = (Join-Path $AgentHome $folder); Container = $container }
 }
 
 # The names the CODER_LLM_* settings replaced; a .env that still sets one is
@@ -1036,6 +1052,9 @@ function New-CoderContainer {
     $vision = Get-CoderVisionMount -Key $Key
     if (-not (Test-Path -LiteralPath $vision.Host)) { New-Item -ItemType Directory -Force $vision.Host | Out-Null }
     $a += @('--volume', "$($vision.Host):$($vision.Container)")
+    $harness = Get-CoderHarnessMount
+    if (-not (Test-Path -LiteralPath $harness.Host)) { New-Item -ItemType Directory -Force $harness.Host | Out-Null }
+    $a += @('--volume', "$($harness.Host):$($harness.Container)")
 
     # Process environment first, then the .env Get-CoderDotEnvPath names -
     # the same order docker-compose uses, resolved in one place by
