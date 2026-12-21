@@ -809,6 +809,8 @@ function Test-CoderHostOsFlag {
     #>
     param([string]$Name)
     $envLines = docker inspect $Name --format '{{range .Config.Env}}{{println .}}{{end}}' 2>$null
+    # A failed inspect proves nothing; never tell the user to recreate a container on a hiccup.
+    if ($LASTEXITCODE -ne 0) { return $true }
     return [bool](@($envLines) -contains 'CODER_HOST_OS=windows')
 }
 

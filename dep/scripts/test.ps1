@@ -1457,21 +1457,28 @@ try {
         $m = Get-Module posh-codeWrapper
         $out = & $m {
             $r = @{}
-            foreach ($case in 'Old', 'New') {
+            foreach ($case in 'Old', 'New', 'InspectFailed') {
                 $script:CoderTestEnv = if ($case -eq 'New') { @('PATH=/x', 'CODER_HOST_OS=windows') } else { @('PATH=/x') }
+                $script:CoderTestInspectRc = if ($case -eq 'InspectFailed') { 1 } else { 0 }
                 function script:docker {
-                    if ($args -contains 'inspect') { Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global; $script:CoderTestEnv }
+                    if ($args -contains 'inspect') {
+                        Set-Variable -Name LASTEXITCODE -Value $script:CoderTestInspectRc -Scope Global
+                        if ($script:CoderTestInspectRc -eq 0) { $script:CoderTestEnv }
+                    }
                     else { Set-Variable -Name LASTEXITCODE -Value 3 -Scope Global }
                 }
                 try { $r[$case] = (Show-CoderHarnessUrl -Name n -Port 26123 6>&1 | Out-String) }
                 finally { Remove-Item Function:\docker -ErrorAction SilentlyContinue }
             }
-            Remove-Variable -Name CoderTestEnv -Scope Script -ErrorAction SilentlyContinue
+            Remove-Variable -Name CoderTestEnv, CoderTestInspectRc -Scope Script -ErrorAction SilentlyContinue
             $r
         }
         $hint = 'was created before CODER_HOST_OS existed'
         if ($out.Old -notlike "*$hint*") { throw "no recreate hint for a container without CODER_HOST_OS: $($out.Old)" }
         if ($out.New -like "*$hint*") { throw "a container with CODER_HOST_OS=windows was told to recreate: $($out.New)" }
+        # A failed inspect proves nothing about the container; telling the user to recreate a working
+        # one on a daemon hiccup would cost them the container for nothing.
+        if ($out.InspectFailed -like "*$hint*") { throw "a failed docker inspect produced the recreate hint: $($out.InspectFailed)" }
     }
 
     Test-Step 'the macOS host side holds its contracts' {
