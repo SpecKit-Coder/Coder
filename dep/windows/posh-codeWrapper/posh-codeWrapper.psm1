@@ -2536,7 +2536,7 @@ function Show-CoderSplash {
         Write-Host '  == C O D E R ==' -ForegroundColor Yellow
     }
 
-    Write-Host "`n$version`n  C O N T A I N E R I Z E D    D E V    E N V I R O N M E N T" -ForegroundColor DarkCyan
+    Write-Host "`n$version`n  SpecKit Development" -ForegroundColor DarkCyan
     Write-Host '  ' -NoNewline
     for ($i=0;$i-le78;$i++){Write-Host '-' -ForegroundColor DarkCyan -NoNewline}
     Write-Host ""
