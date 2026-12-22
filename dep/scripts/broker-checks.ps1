@@ -300,7 +300,10 @@ Test-Step 'containers: stopped, unmanaged, hashless or unparseable gives null' {
 
 Test-Step 'containers: lookups are cached for the TTL and repeated after it' {
     $calls = [System.Collections.Generic.List[string]]::new()
-    $inspect = [Func[string, string]] { param($n) $calls.Add($n); New-InspectJson }.GetNewClosure()
+    # Built outside the closure: GetNewClosure sees captured variables and global functions only, and
+    # New-InspectJson is not global when test.ps1 is called from another script, as GitHub Actions does.
+    $json = New-InspectJson
+    $inspect = [Func[string, string]] { param($n) $calls.Add($n); $json }.GetNewClosure()
     $r = [CoderBroker.ContainerResolver]::new($inspect, [TimeSpan]::FromSeconds(60))
     $t = [DateTime]::new(2026, 12, 21, 12, 0, 0, [DateTimeKind]::Utc)
     $null = $r.Resolve('coder-a-1', $t); $null = $r.Resolve('coder-a-1', $t.AddSeconds(30))
