@@ -1469,7 +1469,7 @@ show_splash() {
         printf '  %s\n' "$(_paint 1 yellow '== C O D E R ==')"
     fi
 
-    printf '\n  %s\n' "$(_paint 1 darkcyan "P O W E R   P L A T F O R M   D E V   v$CODER_VERSION")"
+    printf '\n  %s\n' "$(_paint 1 darkcyan "SpecKit Development   v$CODER_VERSION")"
     printf '  %s\n' "$(_paint 1 darkcyan "$(printf '%*s' 79 '' | tr ' ' '-')")"
 
     for line in "${SPLASH_COMMANDS[@]}"; do
