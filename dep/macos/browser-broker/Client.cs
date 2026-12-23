@@ -16,7 +16,7 @@ namespace CoderBroker
     /// </summary>
     public sealed class Client
     {
-        public const int Ok = 0, Failed = 2, NotRunning = 3, Unusable = 5;
+        public const int Ok = 0, Failed = 2, NotRunning = 3, Busy = 4, Unusable = 5;
         readonly string dir;
         readonly BrokerState state;
         // Loopback only: a proxy from the environment or the system settings must not see it.
@@ -69,7 +69,7 @@ namespace CoderBroker
         public int Health(int timeoutMs)
         {
             var h = HealthOf(timeoutMs);
-            if (h == null) return NoBroker();
+            if (h == null) return HostState.IsHeld(dir, "broker") ? Fail(Busy, "the browser broker is running but does not answer") : NoBroker();
             Console.WriteLine(state.port);
             string problem = Problem(h);
             return problem == null ? Ok : Fail(Unusable, problem);

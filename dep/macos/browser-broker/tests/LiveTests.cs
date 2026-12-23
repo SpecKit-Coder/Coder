@@ -100,25 +100,32 @@ public sealed class LiveBroker : IDisposable
     }
 
     /// <summary>One browser-level command over the container's own proxied connection.</summary>
-    public JsonNode Cdp(string container, params (string Method, JsonObject Params)[] calls)
+    public JsonNode Cdp(string container, params (string Method, JsonObject Params)[] calls) => CdpOn(container, null, calls.Select(c => ((string)null, c.Method, c.Params)).ToArray());
+
+    /// <summary>As Cdp, on the socket of one page when given, each call on a session. "$" is the session the last attach returned.</summary>
+    public JsonNode CdpOn(string container, string page, params (string Session, string Method, JsonObject Params)[] calls)
     {
         using var ws = new ClientWebSocket();
         ws.Options.Proxy = null;
         ws.Options.SetRequestHeader("Authorization", "Bearer " + Tokens.ForContainer(Master, container));
         ws.Options.SetRequestHeader("X-Coder-Container", container);
         using var cts = new CancellationTokenSource(10000);
-        ws.ConnectAsync(new Uri((string)Call("GET", "/cdp/" + container + "/json/version", container).Json["webSocketDebuggerUrl"]), cts.Token).Wait();
-        JsonNode last = null; int id = 0;
+        ws.ConnectAsync(new Uri(page != null ? "ws://127.0.0.1:" + Port + "/cdp/" + container + "/devtools/page/" + page
+            : (string)Call("GET", "/cdp/" + container + "/json/version", container).Json["webSocketDebuggerUrl"]), cts.Token).Wait();
+        JsonNode last = null; int id = 0; string attached = null;
         foreach (var c in calls)
         {
             id++;
-            ws.SendAsync(Encoding.UTF8.GetBytes(new JsonObject { ["id"] = id, ["method"] = c.Method, ["params"] = c.Params }.ToJsonString()), WebSocketMessageType.Text, true, cts.Token).Wait();
+            var m = new JsonObject { ["id"] = id, ["method"] = c.Method, ["params"] = c.Params };
+            if (c.Session != null) m["sessionId"] = c.Session == "$" ? attached : c.Session;
+            ws.SendAsync(Encoding.UTF8.GetBytes(m.ToJsonString()), WebSocketMessageType.Text, true, cts.Token).Wait();
             do
             {
                 var ms = new MemoryStream(); var buf = new byte[65536]; WebSocketReceiveResult r;
                 do { r = ws.ReceiveAsync(new ArraySegment<byte>(buf), cts.Token).Result; ms.Write(buf, 0, r.Count); } while (!r.EndOfMessage);
                 last = JsonNode.Parse(ms.ToArray());
             } while ((int?)last["id"] != id);
+            attached = (string)last["result"]?["sessionId"] ?? attached;
         }
         return last;
     }
@@ -233,6 +240,78 @@ public sealed class LiveTests : IClassFixture<LiveBroker>
         for (int i = 0; b.EdgePages("shared").Any(p => (string)p["id"] == id); i++) { Assert.True(i < 20, "the tab is still open"); Thread.Sleep(100); }
     }
 
+    static JsonObject P(string name, JsonNode value) => new JsonObject { [name] = value };
+    static JsonObject Attach(string target) => new JsonObject { ["targetId"] = target, ["flatten"] = true };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_page_session_sees_and_attaches_to_no_other_tab(bool pageSocket)
+    {
+        string me = "iso" + pageSocket, other = "vic" + pageSocket;
+        b.Container(me); b.Container(other);
+        string mine = (string)b.Open(me)["targetId"], victim = (string)b.Open(other)["targetId"];
+        JsonNode On(string method, JsonObject p) => pageSocket ? b.CdpOn(me, mine, (null, method, p))
+            : b.CdpOn(me, null, (null, "Target.attachToTarget", Attach(mine)), ("$", method, p));
+        Assert.Equal(new[] { mine }, On("Target.getTargets", new JsonObject())["result"]["targetInfos"].AsArray().Where(t => (string)t["type"] == "page").Select(t => (string)t["targetId"]));
+        Assert.NotNull(On("Target.attachToTarget", Attach(victim))["error"]);
+        Assert.Equal(2, (int)On("Runtime.evaluate", P("expression", "1+1"))["result"]["result"]["value"]);
+    }
+
+    [Fact]
+    public void A_container_cannot_open_host_files()
+    {
+        b.Container("files");
+        string secret = "file://" + Path.Combine(b.Dir, "broker.json");
+        Assert.Equal(400, b.Call("POST", "/v1/sessions", "files", new JsonObject { ["url"] = secret }.ToJsonString()).Status);
+        string mine = (string)b.Open("files")["targetId"];
+        Assert.NotNull(b.Cdp("files", ("Target.createTarget", P("url", secret)))["error"]);
+        foreach (var url in new[] { secret, "FILE" + secret.Substring(4), " " + secret, "view-source:" + secret, "edge://version" })
+            Assert.True(b.CdpOn("files", mine, (null, "Page.navigate", P("url", url)))["error"] != null, url);
+        // What a page itself can do: the browser refuses these, and the broker relies on it.
+        foreach (var js in new[] { "location.href='" + secret + "'", "window.open('" + secret + "')", "document.body.appendChild(document.createElement('iframe')).src='" + secret + "'" })
+            b.CdpOn("files", mine, (null, "Runtime.evaluate", new JsonObject { ["expression"] = js, ["userGesture"] = true }));
+        Thread.Sleep(500);
+        Assert.DoesNotContain(b.EdgePages("shared"), p => ((string)p["url"]).StartsWith("file:", StringComparison.Ordinal));
+        Assert.DoesNotContain(b.Master, b.CdpOn("files", mine, (null, "Page.captureSnapshot", new JsonObject()))["result"]["data"].ToString());
+    }
+
+    [Fact]
+    public void A_tab_cannot_reach_the_browsers_own_debugging_port()
+    {
+        b.Container("port");
+        string mine = (string)b.Open("port")["targetId"];
+        int edge = (int)b.Instance("shared")["edgePort"];
+        foreach (var host in new[] { "127.0.0.1", "localhost", "0.0.0.0", "[::ffff:127.0.0.1]" })
+        {
+            b.CdpOn("port", mine, (null, "Page.navigate", P("url", "http://" + host + ":" + edge + "/json/list")));
+            Thread.Sleep(200);
+            string text = (string)b.CdpOn("port", mine, (null, "Runtime.evaluate", P("expression", "document.documentElement.innerText")))["result"]["result"]["value"];
+            Assert.DoesNotContain("webSocketDebuggerUrl", text);
+        }
+    }
+
+    [Fact]
+    public void Every_port_the_browser_may_debug_on_is_closed_to_its_pages()
+    {
+        b.Container("ports");
+        string mine = (string)b.Open("ports")["targetId"];
+        foreach (int p in BrowserInstance.RestrictedPorts)
+            Assert.Equal("net::ERR_UNSAFE_PORT", (string)b.CdpOn("ports", mine, (null, "Page.navigate", P("url", "http://127.0.0.1:" + p + "/")))["result"]["errorText"]);
+    }
+
+    [Fact]
+    public void Two_hundred_and_fifty_six_silent_connections_lock_nobody_out()
+    {
+        var idle = new List<TcpClient>();
+        try
+        {
+            for (int i = 0; i < 300; i++) { idle.Add(new TcpClient(AddressFamily.InterNetwork)); idle[i].Connect(IPAddress.Loopback, b.Port); Thread.Sleep(1); }
+            Assert.Equal(0, b.Verb("health").Exit);
+        }
+        finally { idle.ForEach(c => c.Dispose()); }
+    }
+
     // On macOS the browser keeps running after its last window closes.
     void CloseEveryWindow(string container, string hash)
     {
@@ -279,6 +358,39 @@ public sealed class LiveTests : IClassFixture<LiveBroker>
 [Trait("Category", "Live")]
 public sealed class LiveStopTests
 {
+    [Fact]
+    public void Nothing_reopens_a_browser_during_shutdown()
+    {
+        using var b = new LiveBroker();
+        var names = Enumerable.Range(0, 3).Select(i => "c" + i).ToList();
+        foreach (var n in names) { b.Container(n, n); b.Open(n); }
+        bool done = false;
+        var pollers = names.Select(n => Task.Run(() => { while (!Volatile.Read(ref done)) { try { b.Call("POST", "/v1/sessions", n, "{\"reuse\":true}"); } catch (Exception) { } Thread.Sleep(20); } })).ToArray();
+        Thread.Sleep(100);
+        using (var k = Process.Start("/bin/kill", new[] { "-TERM", b.Broker.Id.ToString() })) k.WaitForExit();
+        bool exited = b.Broker.WaitForExit(15000);
+        Volatile.Write(ref done, true); Task.WaitAll(pollers);
+        using var ps = Process.Start(new ProcessStartInfo("/bin/ps", "-axww -o pid=,command=") { RedirectStandardOutput = true });
+        var left = ps.StandardOutput.ReadToEnd().Split('\n').Where(l => l.Contains("--user-data-dir=" + b.Dir) && !l.Contains("--type=")).ToList();
+        foreach (var l in left) Process.GetProcessById(int.Parse(l.Trim().Split(' ')[0])).Kill(true);
+        Assert.True(exited, "the broker is still running");
+        Assert.Empty(left);
+    }
+
+    [Fact]
+    public void A_browser_that_stalls_is_waited_for_not_replaced()
+    {
+        using var b = new LiveBroker();
+        b.Container("c");
+        b.Open("c");
+        int edge = (int)b.Instance("shared")["pid"];
+        void Signal(string s) { using var k = Process.Start("/bin/kill", new[] { s, edge.ToString() }); k.WaitForExit(); }
+        Signal("-STOP");
+        var wake = Task.Run(() => { Thread.Sleep(3000); Signal("-CONT"); });
+        try { b.Open("c"); } finally { wake.Wait(); }
+        Assert.Equal(edge, (int)b.Instance("shared")["pid"]);
+    }
+
     static bool Runs(int pid) { try { using var p = Process.GetProcessById(pid); return !p.HasExited; } catch (ArgumentException) { return false; } }
 
     [Theory]

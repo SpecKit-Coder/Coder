@@ -819,7 +819,7 @@ case "$1" in
     ps) [ -n "${RUNNING:-}" ] && printf '%s\n' $RUNNING ;;
     inspect) case "$*" in *State.Status*) echo running ;; *harness.port*) echo 26001 ;; *) exit 1 ;; esac ;;
     exec) case "$*" in
-              *'cat > /run/coder/broker.json'*) [ -z "${EXEC_FAILS:-}" ] || exit 1; cat >> "$HOME/stdin" ;;
+              *'cat > /run/coder/broker.json'*) [ -z "${EXEC_FAILS:-}" ] || exit 1; case "$*" in *" ${EXEC_FAILS_FOR:-none} "*) exit 1 ;; esac; cat >> "$HOME/stdin" ;;
               *' url') echo 'http://127.0.0.1:26001/?token=HARNESSTOKEN' ;;
           esac ;;
 esac
@@ -829,7 +829,7 @@ cat > "$stubs/broker" <<'STUB'
 #!/bin/bash
 echo "broker $*" >> "$HOME/calls"
 case "$1" in
-    health) [ -f "$HOME/up" ] || exit 3; echo 19220; [ -z "${PROBLEM:-}" ] || { echo "$PROBLEM" >&2; exit 5; } ;;
+    health) [ -z "${BUSY:-}" ] || exit 4; [ -f "$HOME/up" ] || exit 3; echo 19220; [ -z "${PROBLEM:-}" ] || { echo "$PROBLEM" >&2; exit 5; } ;;
     container-json) echo "{\"container\":\"$2\",\"token\":\"SECRET-$2\"}" ;;
     open) cat > "$HOME/open.stdin" ;;
     stop) [ -f "$HOME/up" ] || exit 3; rm -f "$HOME/up" ;;
@@ -882,6 +882,17 @@ brk 'broker_connect c2' 'RUNNING=c1 c2' >/dev/null
 [ "$(cat "$BHOME/stdin")" = '{"container":"c2","token":"SECRET-c2"}' ] || bad "with the broker running only the named container is synced: $(cat "$BHOME/stdin")"
 [ "$(calls 'launchctl bootstrap')" = 1 ] || bad "a running broker was started again"
 
+# Another container that cannot be written to is not this one's problem.
+check; bnew
+out="$(brk 'broker_connect c1' 'RUNNING=c1 c2' EXEC_FAILS_FOR=c2)"
+case "$out" in *'headless Chromium'*) bad "a failed sync of another container was reported as this one's: $out" ;; esac
+
+# A broker that is alive but slow keeps its Edge windows.
+check; bnew
+out="$(brk 'sleep() { :; }; broker_connect c1; echo "rc=$?"' BUSY=1)"
+case "$out" in *'does not answer'*'rc=0') ;; *) bad "a busy broker: $out" ;; esac
+[ "$(calls launchctl)" = 0 ] || bad "a busy broker was stopped: $(grep launchctl "$BHOME/calls")"
+
 # The write into the container is the psm1's own command.
 if [ -f "$module" ]; then
     check
@@ -898,6 +909,7 @@ brk 'BROKER_DIR="$ODD"; BROWSER_PROFILE=shared; broker_plist "$ODD/broker.plist"
 plutil -lint "$plist" >/dev/null 2>&1 || bad "the launchd plist is not valid: $(cat "$plist" 2>/dev/null)"
 [ "$(plutil -extract EnvironmentVariables xml1 -o - "$plist" 2>/dev/null | grep -c '<key>')" = 1 ] || bad "the plist's environment is not DOCKER_HOST alone"
 [ "$(plutil -extract EnvironmentVariables.DOCKER_HOST raw -o - "$plist" 2>/dev/null)" = 'unix:///x&y.sock' ] || bad "DOCKER_HOST did not reach the plist"
+[ "$(plutil -extract ExitTimeOut raw -o - "$plist" 2>/dev/null)" = 30 ] || bad "launchd's 5 s would cut the browsers' shutdown short"
 [ "$(plutil -extract Label raw -o - "$plist" 2>/dev/null)" = "$label" ] || bad "the plist's label is wrong"
 [ "$(stat -f %Lp "$plist" 2>/dev/null)" = 600 ] || bad "the plist is not owner-only"
 got="$(plutil -extract ProgramArguments json -o - "$plist" 2>/dev/null | sed 's|\\/|/|g')"
@@ -1192,6 +1204,16 @@ out="$(binstall "$home" "file://$tmp/nowhere")" || bad "an unreachable download 
 [ "$(installed_files "$home/$vdir")" = "$payload_want" ] || bad "an unreachable download left files behind"
 case "$out" in *'could not download the browser broker'*) ;; *) bad "an unreachable download was not reported: $out" ;; esac
 "$home/$vdir/bin/coder" --version >/dev/null 2>&1 || bad "coder does not run without the broker"
+
+# A server that goes silent in the middle of the file must not hold the install up.
+check; home="$tmp/bhome6"
+( printf 'HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\nabc'; sleep 30 ) | nc -l 127.0.0.1 28731 >/dev/null 2>&1 & stall=$!
+sleep 0.5; mkdir -p "$home"; began=$SECONDS
+out="$(env -i HOME="$home" PATH="/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/zsh TERM=dumb CODER_BROKER_STALL_SECONDS=2 \
+    CODER_BROKER_BASE_URL=http://127.0.0.1:28731 /bin/bash "$bsrc/install-macos.sh" 2>&1)" || bad "a stalled download failed the install"
+[ $((SECONDS - began)) -lt 20 ] || bad "a stalled download held the install up for $((SECONDS - began)) s"
+[ "$(installed_files "$home/$vdir")" = "$payload_want" ] || bad "a stalled download left files behind"
+pkill -P "$stall" 2>/dev/null; kill "$stall" 2>/dev/null; wait "$stall" 2>/dev/null
 
 check; home="$tmp/bhome4"
 binstall "$home" "file://$tmp/releases" --no-broker >/dev/null || bad "--no-broker failed"

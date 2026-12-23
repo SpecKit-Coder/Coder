@@ -8,7 +8,8 @@ namespace CoderBroker
     /// <summary>
     /// The macOS host browser broker. dep/macos/bin/coder runs it through launchd.
     /// Exit codes: 0 ok, 2 failed or bad arguments, 3 another broker holds the state folder (run,
-    /// rotate) or none answers (the others), 5 the broker runs but cannot open a browser (health).
+    /// rotate) or none answers (the others), 4 one runs but does not answer (health),
+    /// 5 it runs but cannot open a browser (health).
     /// </summary>
     public static class Program
     {
@@ -101,7 +102,10 @@ namespace CoderBroker
             if (mode != "project" && mode != "shared") throw new UsageError("--mode must be project or shared");
             int port = o.Number("--port", 19220, 1, 65535 - 20), cleanup = o.Number("--cleanup-seconds", 60, 1, 86400);
             HostState.Prepare(dir);
-            using (var held = HostState.TryLock(dir, "broker"))
+            // `health` and `stop` hold the lock for an instant to see whether it is free: that is not another broker.
+            FileStream held = null;
+            for (int i = 0; i < 10 && (held = HostState.TryLock(dir, "broker")) == null; i++) System.Threading.Thread.Sleep(50);
+            using (held)
             {
                 if (held == null) return Held(dir);
                 // --browser names the program itself, so there is no managed policy to look up for it.

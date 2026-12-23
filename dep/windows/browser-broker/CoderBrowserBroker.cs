@@ -213,18 +213,95 @@ namespace CoderBroker
     }
 
     /// <summary>
+    /// Which CDP commands a container may send at all. Edge runs as the user, so a tab on a file: URL, or
+    /// a command that takes a path, would read the user's own files, the broker's token among them. A web
+    /// page cannot open a file: URL by itself; only the commands here can.
+    /// </summary>
+    public static class CommandPolicy
+    {
+        static readonly HashSet<string> TargetMethods = new HashSet<string> {
+            "Target.attachToTarget", "Target.activateTarget", "Target.closeTarget", "Target.getTargetInfo", "Target.detachFromTarget",
+            "Target.createTarget", "Target.getTargets", "Target.attachToBrowserTarget", "Target.setAutoAttach", "Target.setDiscoverTargets",
+            "Target.createBrowserContext", "Target.disposeBrowserContext", "Target.getBrowserContexts" };
+        static readonly HashSet<string> Refused = new HashSet<string> {
+            "DOM.setFileInputFiles", "Page.handleFileChooser",                 // host files into a page
+            "Browser.close", "Browser.crash", "Browser.crashGpuProcess" };     // the window is not only the container's
+        static readonly HashSet<string> TakesUrl = new HashSet<string> {
+            "Target.createTarget", "Page.navigate", "Fetch.continueRequest", "Network.continueInterceptedRequest", "Network.loadNetworkResource" };
+        static readonly System.Text.RegularExpressions.Regex Web = new System.Text.RegularExpressions.Regex(
+            "^(https?://|data:|blob:https?://|about:blank(\\z|[?#]))", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        /// <summary>Web pages, data: and about:blank. Exact prefixes, so no spelling the browser would tidy up gets by.</summary>
+        public static bool AllowedUrl(string url) { return string.IsNullOrEmpty(url) || Web.IsMatch(url); }
+
+        /// <summary>
+        /// Throws unless the message is one JSON object that names each of its fields, and each of its
+        /// params, once: with two of a name, this filter and the browser could act on different ones.
+        /// </summary>
+        public static void RequireUnambiguous(byte[] data)
+        {
+            var r = new Utf8JsonReader(data);
+            var top = new HashSet<string>(); var inner = new HashSet<string>();
+            string field = null;
+            if (!r.Read() || r.TokenType != JsonTokenType.StartObject) throw new JsonException("not an object");
+            while (r.Read())
+            {
+                if (r.TokenType != JsonTokenType.PropertyName || r.CurrentDepth > 2) continue;
+                string name = r.GetString();
+                if (r.CurrentDepth == 1) field = name;
+                if (r.CurrentDepth == 1 ? !top.Add(name) : field == "params" && !inner.Add(name)) throw new JsonException("repeated field " + name);
+            }
+        }
+
+        /// <summary>Null when the command may go on, perhaps rewritten, else why not.</summary>
+        public static string Check(string method, ref byte[] data)
+        {
+            if (method == null) return "a command needs a method (refused by coder broker)";
+            if (Refused.Contains(method) || method.StartsWith("Extensions.", StringComparison.Ordinal) || method.StartsWith("PWA.", StringComparison.Ordinal)
+                || (method.StartsWith("Target.", StringComparison.Ordinal) && !TargetMethods.Contains(method)))
+                return method + " is refused by coder broker";
+            if (TakesUrl.Contains(method))
+            {
+                var url = JsonNode.Parse(data)["params"]?["url"];
+                if (url != null && !AllowedUrl((string)url)) return "only http, https, data and about:blank URLs can be opened (refused by coder broker)";
+            }
+            else if (method == "Input.dispatchDragEvent")
+            {
+                var files = JsonNode.Parse(data)["params"]?["data"]?["files"];
+                if (files != null) return "dragging host files is refused by coder broker";
+            }
+            else if (method == "Browser.setDownloadBehavior" || method == "Page.setDownloadBehavior")
+            {
+                // Playwright sends its own container's folder on every connection. Downloads go where the user's browser puts them.
+                var msg = JsonNode.Parse(data);
+                var p = msg["params"] as JsonObject;
+                if (p != null && p.ContainsKey("downloadPath"))
+                {
+                    p.Remove("downloadPath");
+                    p["behavior"] = "default";
+                    data = Encoding.UTF8.GetBytes(msg.ToJsonString());
+                }
+            }
+            return null;
+        }
+    }
+
+    /// <summary>
     /// The access boundary between one container's CDP connection and a shared Edge instance.
     /// The container sees only page targets in <c>allowed</c> (tabs the broker opened for it), tabs it
     /// creates itself, and popups of those; the harness tab, the user's tabs and extension targets stay
     /// invisible and untouchable. Pure: every call returns the messages to send, in order.
-    /// Rules are applied to browser-level traffic: the root connection and any session attached to the
-    /// browser target. Proven against Playwright 1.56 and Edge 159 in Phase 0 (P5).
+    /// Target.* is checked on every session: a page's session answers it too, for every target there is.
+    /// Commands that would read the host's files, or reach past the browser, are refused by CommandPolicy.
+    /// Proven against Playwright 1.56 and Edge 159.
     /// </summary>
     public sealed class TargetFilter
     {
         public const long ProxyIdBase = 2000000000;
         static readonly HashSet<string> Guarded = new HashSet<string> {
-            "Target.attachToTarget", "Target.activateTarget", "Target.closeTarget", "Target.getTargetInfo", "Target.exposeDevToolsProtocol" };
+            "Target.attachToTarget", "Target.activateTarget", "Target.closeTarget", "Target.getTargetInfo" };
+
+        static readonly HashSet<string> OwnParts = new HashSet<string> { "iframe", "worker", "shared_worker", "service_worker", "worklet" };
 
         readonly ConcurrentDictionary<string, byte> allowed;
         readonly Action<string> onAdopted;
@@ -236,12 +313,15 @@ namespace CoderBroker
         long proxyId = ProxyIdBase;
         readonly object gate = new object();
 
-        public TargetFilter(ConcurrentDictionary<string, byte> allowed, Action<string> onAdopted)
+        readonly bool pageSocket;      // the connection is one page's own, not the browser's
+
+        public TargetFilter(ConcurrentDictionary<string, byte> allowed, Action<string> onAdopted) : this(allowed, onAdopted, false) { }
+        public TargetFilter(ConcurrentDictionary<string, byte> allowed, Action<string> onAdopted, bool pageSocket)
         {
-            this.allowed = allowed; this.onAdopted = onAdopted;
+            this.allowed = allowed; this.onAdopted = onAdopted; this.pageSocket = pageSocket;
         }
 
-        bool BrowserLevel(string sessionId) { return sessionId == null || browserSessions.Contains(sessionId); }
+        bool BrowserLevel(string sessionId) { return sessionId == null ? !pageSocket : browserSessions.Contains(sessionId); }
         static string Key(string sessionId, long id) { return (sessionId ?? "") + ":" + id; }
         static byte[] Bytes(JsonNode n) { return Encoding.UTF8.GetBytes(n.ToJsonString()); }
 
@@ -288,23 +368,28 @@ namespace CoderBroker
             lock (gate)
             {
                 var o = new List<Outgoing>();
+                CommandPolicy.RequireUnambiguous(data);
                 long id; string method, sessionId;
                 Peek(data, out id, out method, out sessionId);
-                if (method != null && method.StartsWith("Target.", StringComparison.Ordinal) && BrowserLevel(sessionId))
+                string refused = CommandPolicy.Check(method, ref data);
+                if (refused == null && method != null && method.StartsWith("Target.", StringComparison.Ordinal))
                 {
-                    var msg = JsonNode.Parse(data);
-                    string target = (string)msg["params"]?["targetId"];
+                    string target = (string)JsonNode.Parse(data)["params"]?["targetId"];
                     if (Guarded.Contains(method) && target != null && !allowed.ContainsKey(target))
+                        refused = "No target with given id found (hidden by coder broker)";
+                    else
                     {
-                        var err = new JsonObject { ["id"] = id, ["error"] = new JsonObject {
-                            ["code"] = -32000, ["message"] = "No target with given id found (hidden by coder broker)" } };
-                        if (sessionId != null) err["sessionId"] = sessionId;
-                        o.Add(new Outgoing(Dest.Client, Bytes(err)));
-                        return o;
+                        if (method == "Target.createTarget") pendingCreates++;
+                        if (method == "Target.createTarget" || method == "Target.getTargets" || method == "Target.attachToBrowserTarget")
+                            pending[Key(sessionId, id)] = method;
                     }
-                    if (method == "Target.createTarget") pendingCreates++;
-                    if (method == "Target.createTarget" || method == "Target.getTargets" || method == "Target.attachToBrowserTarget")
-                        pending[Key(sessionId, id)] = method;
+                }
+                if (refused != null)
+                {
+                    var err = new JsonObject { ["id"] = id, ["error"] = new JsonObject { ["code"] = -32000, ["message"] = refused } };
+                    if (sessionId != null) err["sessionId"] = sessionId;
+                    o.Add(new Outgoing(Dest.Client, Bytes(err)));
+                    return o;
                 }
                 o.Add(new Outgoing(Dest.Edge, data));
                 return o;
@@ -321,14 +406,15 @@ namespace CoderBroker
             }
         }
 
-        void Hide(string sessionId, bool waiting, List<Outgoing> o)
+        void Hide(string sessionId, bool waiting, string parent, List<Outgoing> o)
         {
             hiddenSessions.Add(sessionId);
             if (waiting)
                 o.Add(new Outgoing(Dest.Edge, Bytes(new JsonObject {
                     ["id"] = ++proxyId, ["method"] = "Runtime.runIfWaitingForDebugger", ["sessionId"] = sessionId })));
-            o.Add(new Outgoing(Dest.Edge, Bytes(new JsonObject {
-                ["id"] = ++proxyId, ["method"] = "Target.detachFromTarget", ["params"] = new JsonObject { ["sessionId"] = sessionId } })));
+            var detach = new JsonObject { ["id"] = ++proxyId, ["method"] = "Target.detachFromTarget", ["params"] = new JsonObject { ["sessionId"] = sessionId } };
+            if (parent != null) detach["sessionId"] = parent;
+            o.Add(new Outgoing(Dest.Edge, Bytes(detach)));
         }
 
         void Route(byte[] data, List<Outgoing> o)
@@ -339,8 +425,7 @@ namespace CoderBroker
             if (id >= ProxyIdBase) return;                                           // reply to the proxy's own command
             if (sessionId != null && hiddenSessions.Contains(sessionId)) return;     // anything on a hidden session
 
-            if (!BrowserLevel(sessionId)) { o.Add(new Outgoing(Dest.Client, data)); return; }
-
+            bool child = !BrowserLevel(sessionId);
             string m;
             if (id >= 0 && pending.TryGetValue(Key(sessionId, id), out m))
             {
@@ -380,8 +465,10 @@ namespace CoderBroker
                             var info = p["targetInfo"];
                             if ((string)info["type"] == "browser") browserSessions.Add((string)p["sessionId"]);
                             if (Visible(info)) break;
+                            // A page's own frames and workers. Its session cannot have attached to anyone else's: that is guarded.
+                            if (child && OwnParts.Contains((string)info["type"] ?? "")) break;
                             if (MaybeCreated(info)) { held.Add(data); return; }
-                            Hide((string)p["sessionId"], (bool?)p["waitingForDebugger"] == true, o);
+                            Hide((string)p["sessionId"], (bool?)p["waitingForDebugger"] == true, child ? sessionId : null, o);
                             return;
                         }
                     case "Target.targetCreated":
@@ -567,11 +654,13 @@ namespace CoderBroker
     /// </summary>
     public sealed class LoopbackServer
     {
-        const int MaxHead = 16 * 1024, MaxConnections = 256, MaxDrain = 64 * 1024;
+        const int MaxHead = 16 * 1024, MaxSilent = 256, MaxDrain = 64 * 1024;
         static readonly TimeSpan HeadTimeout = TimeSpan.FromSeconds(10);
         readonly Func<HttpExchange, Task> handler;
         TcpListener listener;
-        int connections;
+        // Connections whose request has not arrived yet, oldest first. Past the limit the oldest is dropped, not
+        // the newest: a real request arrives at once, so whoever opens silent ones only crowds out their own.
+        readonly LinkedList<TcpClient> silent = new LinkedList<TcpClient>();
         volatile bool stopped;
 
         public LoopbackServer(Func<HttpExchange, Task> handler) { this.handler = handler; }
@@ -596,17 +685,26 @@ namespace CoderBroker
                 TcpClient c;
                 try { c = await listener.AcceptTcpClientAsync(); }
                 catch (Exception) { if (stopped) return; await Task.Delay(50); continue; }   // e.g. out of file handles
-                if (Interlocked.Increment(ref connections) > MaxConnections) { Interlocked.Decrement(ref connections); c.Dispose(); continue; }
+                var node = new LinkedListNode<TcpClient>(c);
+                TcpClient drop = null;
+                lock (silent)
+                {
+                    silent.AddLast(node);
+                    if (silent.Count > MaxSilent) { drop = silent.First.Value; silent.RemoveFirst(); }
+                }
+                if (drop != null) drop.Dispose();
                 _ = Task.Run(async () =>
                 {
-                    try { await Serve(c); }
+                    try { await Serve(c, node); }
                     catch (Exception) { }
-                    finally { c.Dispose(); Interlocked.Decrement(ref connections); }
+                    finally { Arrived(node); c.Dispose(); }
                 });
             }
         }
 
-        async Task Serve(TcpClient c)
+        void Arrived(LinkedListNode<TcpClient> node) { lock (silent) if (node.List != null) silent.Remove(node); }
+
+        async Task Serve(TcpClient c, LinkedListNode<TcpClient> node)
         {
             c.NoDelay = true;
             c.ReceiveTimeout = c.SendTimeout = 10000;      // synchronous body reads and responses
@@ -623,6 +721,7 @@ namespace CoderBroker
                     int i = buf.AsSpan(from, have - from).IndexOf(new byte[] { 13, 10, 13, 10 });
                     if (i >= 0) end = from + i;
                 }
+            Arrived(node);
             int rest = end < 0 ? have : end + 4;
             var x = new HttpExchange(new PrefixedStream(buf.AsSpan(rest, have - rest).ToArray(), net));
             try
@@ -654,9 +753,10 @@ namespace CoderBroker
     public sealed class TargetSummary { public string Id, Type, Url, Title; }
 
     /// <summary>
-    /// One Edge process with a dedicated profile and a random CDP port (read from DevToolsActivePort).
-    /// The broker talks to it over short-lived browser-level WebSockets; containers reach it only
-    /// through the filtering proxy.
+    /// One Edge process with a dedicated profile. Its CDP port is one that browsers refuse to load
+    /// (Chromium's restricted ports), so no page in it can read the unfiltered /json/list. The broker
+    /// talks to it over short-lived browser-level WebSockets; containers reach it only through the
+    /// filtering proxy.
     /// </summary>
     public sealed class BrowserInstance
     {
@@ -667,9 +767,33 @@ namespace CoderBroker
 
         public BrowserInstance(string key, string profileDir, string browserPath) { Key = key; ProfileDir = profileDir; BrowserPath = browserPath; }
 
+        // Measured on Edge 159, and checked by LiveTests: ERR_UNSAFE_PORT for any host name. Published lists differ
+        // (4190 and 6679 do load). Ports a Mac or PC may serve itself (NFS, X11) are left out.
+        public static readonly int[] RestrictedPorts = { 6665, 6666, 6667, 6668, 6669, 6697, 10080, 6566, 4045, 3659, 5060, 5061, 1719, 1720, 1723 };
+        static readonly ConcurrentDictionary<int, byte> Reserved = new ConcurrentDictionary<int, byte>();
+        bool closed;
+
+        static int Reserve()
+        {
+            int from = RandomNumberGenerator.GetInt32(RestrictedPorts.Length);
+            for (int i = 0; i < RestrictedPorts.Length; i++)
+            {
+                int p = RestrictedPorts[(from + i) % RestrictedPorts.Length];
+                byte _;
+                if (!Reserved.TryAdd(p, 0)) continue;
+                var l = new TcpListener(IPAddress.Loopback, p) { ExclusiveAddressUse = true };
+                try { l.Start(); l.Stop(); return p; }
+                catch (SocketException) { Reserved.TryRemove(p, out _); }
+            }
+            throw new BrokerError(503, "no-debugging-port", "no debugging port is free: " + RestrictedPorts.Length + " browser windows can be open at once");
+        }
+
+        void Release() { byte _; Reserved.TryRemove(EdgePort, out _); EdgePort = 0; }
+
         public bool Alive()
         {
-            if (EdgePort <= 0) return false;
+            // Without its process, whatever answers on the port is somebody else's browser.
+            if (EdgePort <= 0 || Proc == null || Proc.HasExited) return false;
             try
             {
                 using (var cts = new CancellationTokenSource(1500))
@@ -683,36 +807,71 @@ namespace CoderBroker
         {
             lock (launchLock)
             {
+                if (closed) throw new BrokerError(503, "shutting-down", "the browser broker is shutting down");
                 if (Alive()) return;
+                // Slow is not gone: a second launch would only hand over to this one, and lose its port.
+                if (EdgePort > 0 && !Proc.HasExited)
+                {
+                    var patience = DateTime.UtcNow.AddSeconds(10);
+                    while (!Proc.HasExited)
+                    {
+                        if (Alive()) return;
+                        if (DateTime.UtcNow > patience) throw new BrokerError(503, "browser-not-answering", "the browser is running but does not answer");
+                        Thread.Sleep(100);
+                    }
+                }
                 Directory.CreateDirectory(ProfileDir);
-                string portFile = Path.Combine(ProfileDir, "DevToolsActivePort");
-                try { File.Delete(portFile); } catch (IOException) { }
-                var psi = new ProcessStartInfo(BrowserPath) { UseShellExecute = false };
-                foreach (var a in new[] { "--user-data-dir=" + ProfileDir, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank" })
-                    psi.ArgumentList.Add(a);
-                Proc = Process.Start(psi);
-                string[] lines = null;
-                var deadline = DateTime.UtcNow.AddSeconds(15);
-                while (DateTime.UtcNow < deadline)
-                {
-                    try { if (File.Exists(portFile)) { lines = File.ReadAllLines(portFile); if (lines.Length >= 2) break; } }
-                    catch (IOException) { }
-                    if (Proc.HasExited) break;
-                    Thread.Sleep(100);
-                }
-                if (lines == null || lines.Length < 2)
-                {
-                    EdgePort = 0;
-                    // A process that exits at once handed the profile to an Edge already running on it without CDP.
-                    throw Proc.HasExited
-                        ? new BrokerError(409, "profile-in-use", "the profile " + ProfileDir + " is open in another browser process without remote debugging")
-                        : new BrokerError(503, "browser-start-failed", "the browser did not open its debugging port within 15 s");
-                }
-                EdgePort = int.Parse(lines[0].Trim());
-                BrowserWsPath = lines[1].Trim();
+                if (EdgePort > 0) Release();
+                // Another broker (another user's, say) can take the port between the probe and the launch.
+                for (int attempt = 1; !Launch(); attempt++)
+                    if (attempt == 4) throw new BrokerError(503, "browser-start-failed", "other programs keep taking the browser's debugging port");
                 try { Version = (string)JsonNode.Parse(Http.GetStringAsync("http://127.0.0.1:" + EdgePort + "/json/version").Result)["Browser"]; }
                 catch (Exception) { Version = null; }
             }
+        }
+
+        /// <summary>Starts the browser on a restricted port. False when something else got that port first.</summary>
+        bool Launch()
+        {
+            int port = Reserve();
+            bool ours = false;
+            try
+            {
+                var psi = new ProcessStartInfo(BrowserPath) { UseShellExecute = false };
+                foreach (var a in new[] { "--user-data-dir=" + ProfileDir, "--remote-debugging-port=" + port, "--no-first-run", "--no-default-browser-check", "about:blank" })
+                    psi.ArgumentList.Add(a);
+                Proc = Process.Start(psi);
+                string ws = null;
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (ws == null && DateTime.UtcNow < deadline && !Proc.HasExited)
+                {
+                    try
+                    {
+                        using (var cts = new CancellationTokenSource(1000))
+                            ws = (string)JsonNode.Parse(Http.GetStringAsync("http://127.0.0.1:" + port + "/json/version", cts.Token).Result)["webSocketDebuggerUrl"];
+                    }
+                    catch (AggregateException) { Thread.Sleep(100); }
+                    catch (JsonException) { break; }
+                }
+                // A process that exits at once handed the profile to an Edge already running on it without CDP.
+                if (Proc.HasExited) throw new BrokerError(409, "profile-in-use", "the profile " + ProfileDir + " is open in another browser process without remote debugging");
+                if (ws != null)
+                {
+                    EdgePort = port;
+                    BrowserWsPath = new Uri(ws).AbsolutePath;
+                    try
+                    {
+                        foreach (var p in (JsonArray)Cdp("SystemInfo.getProcessInfo", null)["processInfo"])
+                            if ((string)p["type"] == "browser" && (int)p["id"] == Proc.Id) ours = true;
+                    }
+                    catch (Exception e) when (e is AggregateException || e is BrokerError || e is InvalidCastException || e is NullReferenceException) { }
+                }
+                if (ours) return true;
+                try { Proc.Kill(true); Proc.WaitForExit(5000); } catch (Exception) { }
+                if (ws == null) throw new BrokerError(503, "browser-start-failed", "the browser did not open its debugging port within 15 s");
+                return false;
+            }
+            finally { if (!ours) { byte _; Reserved.TryRemove(port, out _); EdgePort = 0; } }
         }
 
         /// <summary>One browser-level CDP command over its own short-lived connection.</summary>
@@ -759,11 +918,16 @@ namespace CoderBroker
             return list;
         }
 
+        /// <summary>For good: a request that is still being answered cannot start it again.</summary>
         public void Close()
         {
-            if (Alive()) { try { Cdp("Browser.close", null, 3000); } catch (Exception) { } }
-            try { if (Proc != null && !Proc.WaitForExit(5000)) Proc.Kill(true); } catch (Exception) { }
-            EdgePort = 0;
+            lock (launchLock)
+            {
+                closed = true;
+                if (Alive()) { try { Cdp("Browser.close", null, 3000); } catch (Exception) { } }
+                try { if (Proc != null && !Proc.WaitForExit(5000)) Proc.Kill(true); } catch (Exception) { }
+                Release();
+            }
         }
     }
 
@@ -772,7 +936,7 @@ namespace CoderBroker
     /// <summary>Per container: its allow-list (shared with every filter on its connections), sessions and harness tabs.</summary>
     public sealed class ContainerState
     {
-        public string Name, Hash; public int HarnessPort;
+        public string Name, Hash; public int HarnessPort, Sockets;
         public readonly ConcurrentDictionary<string, byte> Allowed = new ConcurrentDictionary<string, byte>();
         public readonly ConcurrentDictionary<string, BrokerSession> Sessions = new ConcurrentDictionary<string, BrokerSession>();
         public readonly ConcurrentDictionary<string, byte> HarnessTargets = new ConcurrentDictionary<string, byte>();
@@ -791,7 +955,7 @@ namespace CoderBroker
 
     public sealed class BrokerServer
     {
-        const int MaxBody = 16 * 1024;
+        const int MaxBody = 16 * 1024, MaxSockets = 64;
         readonly BrokerOptions o;
         readonly ContainerResolver resolver;
         readonly RateLimiter limiter = new RateLimiter(30, TimeSpan.FromSeconds(10));
@@ -814,6 +978,10 @@ namespace CoderBroker
         /// <summary>Binds the first free port from options.Port; returns it.</summary>
         public int Start()
         {
+            // Requests wait for a browser to start on pool threads; /health must still be answered meanwhile.
+            int workers, io;
+            ThreadPool.GetMinThreads(out workers, out io);
+            ThreadPool.SetMinThreads(Math.Max(workers, 64), io);
             for (int i = 0; i < o.PortTries; i++)
             {
                 var l = new LoopbackServer(Handle);
@@ -832,8 +1000,9 @@ namespace CoderBroker
             stopping.Wait();
             cleanup.Dispose();
             Log("shutting down");
-            foreach (var inst in instances.Values) inst.Close();
+            // No new requests, then every browser at once: launchd gives a stopping job limited time.
             try { listener.Stop(); } catch (Exception) { }
+            Task.WaitAll(instances.Values.Select(inst => Task.Run(() => inst.Close())).ToArray());
         }
 
         /// <summary>Makes Run return, as POST /v1/admin/shutdown does.</summary>
@@ -882,6 +1051,8 @@ namespace CoderBroker
             if (o.BrowserPath == null) throw new BrokerError(503, "no-browser", "neither Edge nor Chrome was found on the host");
             string key = o.Mode == "shared" ? "shared" : c.Hash;
             var inst = instances.GetOrAdd(key, k => new BrowserInstance(k, Path.Combine(o.StateDirectory, "profiles", k), o.BrowserPath));
+            // After the add: Run closes every instance that was added before stopping was set.
+            if (stopping.IsSet) throw new BrokerError(503, "shutting-down", "the browser broker is shutting down");
             inst.Ensure();
             return inst;
         }
@@ -990,12 +1161,19 @@ namespace CoderBroker
             if (o.PolicyBlocked != null) throw new BrokerError(503, "policy", o.PolicyBlocked);
         }
 
+        // The container can read whatever its tab shows.
+        static void RequireWebUrl(string url)
+        {
+            if (!CommandPolicy.AllowedUrl(url)) throw new BrokerError(400, "bad-url", "only http, https, data and about:blank URLs can be opened");
+        }
+
         int Sessions(HttpExchange ctx, string name, string method, string path, string host)
         {
             if (path == "/v1/sessions" && method == "POST")
             {
                 RequireUsable();
                 var body = ParseObject(ctx.ReadBody(MaxBody));
+                RequireWebUrl((string)body["url"]);
                 var c = Container(name, false);
                 var inst = InstanceFor(c);
                 BrokerSession s = null;
@@ -1070,6 +1248,7 @@ namespace CoderBroker
                 var body = ParseObject(ctx.ReadBody(MaxBody));
                 string name = (string)body["container"];
                 if (!Gate.ValidContainerName(name)) throw new BrokerError(400, "bad-container", "container is required");
+                RequireWebUrl((string)body["url"]);
                 var c = Container(name, true);
                 var inst = InstanceFor(c);
                 bool harness = (bool?)body["harness"] == true;
@@ -1143,7 +1322,13 @@ namespace CoderBroker
                 if (!browserLevel && !c.Allowed.ContainsKey(rest.Substring("/devtools/page/".Length)))
                     throw new BrokerError(403, "hidden-target", "that page is not one of this container's tabs");
                 if (!ctx.IsWebSocketRequest) throw new BrokerError(400, "websocket-required", "CDP endpoints need a WebSocket upgrade");
-                await Pump(ctx, c, "ws://127.0.0.1:" + inst.EdgePort + rest, browserLevel);
+                if (Interlocked.Increment(ref c.Sockets) > MaxSockets)
+                {
+                    Interlocked.Decrement(ref c.Sockets);
+                    throw new BrokerError(429, "too-many-connections", "more than " + MaxSockets + " open CDP connections");
+                }
+                try { await Pump(ctx, c, "ws://127.0.0.1:" + inst.EdgePort + rest, browserLevel); }
+                finally { Interlocked.Decrement(ref c.Sockets); }
                 return 101;
             }
             throw new BrokerError(404, "not-found", path);
@@ -1155,7 +1340,7 @@ namespace CoderBroker
                        .Replace("127.0.0.1:" + edgePort + "/devtools", publicPrefix + "/devtools");
         }
 
-        async Task Pump(HttpExchange ctx, ContainerState c, string upstream, bool filtered)
+        async Task Pump(HttpExchange ctx, ContainerState c, string upstream, bool browserLevel)
         {
             var edge = new ClientWebSocket();
             edge.Options.KeepAliveInterval = TimeSpan.Zero;
@@ -1166,7 +1351,7 @@ namespace CoderBroker
             try { client = await ctx.AcceptWebSocketAsync(TimeSpan.FromSeconds(30)); }
             catch (Exception) { edge.Abort(); throw; }
             var clientGate = new SemaphoreSlim(1, 1); var edgeGate = new SemaphoreSlim(1, 1);
-            var filter = filtered ? new TargetFilter(c.Allowed, id => Register(c, id, "agent")) : null;
+            var filter = new TargetFilter(c.Allowed, id => Register(c, id, "agent"), !browserLevel);
 
             Func<List<Outgoing>, Task> send = async outs =>
             {
@@ -1179,8 +1364,8 @@ namespace CoderBroker
                     finally { g.Release(); }
                 }
             };
-            var up = ReadMessages(client, data => send(filter != null ? filter.FromClient(data) : new List<Outgoing> { new Outgoing(Dest.Edge, data) }));
-            var down = ReadMessages(edge, data => send(filter != null ? filter.FromEdge(data) : new List<Outgoing> { new Outgoing(Dest.Client, data) }));
+            var up = ReadMessages(client, data => send(filter.FromClient(data)));
+            var down = ReadMessages(edge, data => send(filter.FromEdge(data)));
             await Task.WhenAny(up, down);
             try { edge.Abort(); } catch (Exception) { }
             try { client.Abort(); } catch (Exception) { }

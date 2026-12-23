@@ -18,7 +18,8 @@ $script:CoderBrokerReferences = @(
     'System.Runtime', 'System.Collections', 'System.Collections.Concurrent', 'System.Console', 'System.Linq',
     'System.Text.Json', 'System.Memory', 'System.Text.Encoding.Extensions', 'System.Runtime.Extensions',
     'Microsoft.Win32.Primitives', 'System.ComponentModel.Primitives', 'System.Diagnostics.Process',
-    'System.Security.Cryptography', 'System.Text.RegularExpressions', 'System.Threading.Thread'
+    'System.Security.Cryptography', 'System.Text.RegularExpressions', 'System.Threading.Thread',
+    'System.Threading.ThreadPool'
 )
 
 # ------------------------------------------------------------ edge policy --

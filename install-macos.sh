@@ -129,7 +129,7 @@ install_broker() { # target file
     done
     url="${CODER_BROKER_BASE_URL:-https://github.com/SpecKit-Coder/Coder/releases/download}/macos-broker-v$broker_version/$broker_file"
     say "downloading the browser broker $broker_version"
-    if ! curl -fsSL --connect-timeout 15 --retry 2 -o "$1" "$url"; then
+    if ! curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time "${CODER_BROKER_STALL_SECONDS:-30}" --retry 2 -o "$1" "$url"; then
         warn "could not download the browser broker from $url. Agents will use the container's headless Chromium; run install-macos.sh again to retry."
     elif ! broker_matches "$1"; then
         warn "the browser broker from $url does not have the pinned checksum, so it was not installed. Agents will use the container's headless Chromium."

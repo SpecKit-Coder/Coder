@@ -84,6 +84,13 @@ namespace CoderBroker
             catch (IOException) { return null; }
         }
 
+        /// <summary>Whether another process holds name.lock. Creates nothing.</summary>
+        public static bool IsHeld(string dir, string name)
+        {
+            if (!File.Exists(Path.Combine(dir, name + ".lock"))) return false;
+            using (var l = TryLock(dir, name)) return l == null;
+        }
+
         static FileStream Lock(string dir)
         {
             var until = DateTime.UtcNow.AddSeconds(15);

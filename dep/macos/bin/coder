@@ -734,7 +734,7 @@ broker_plist() { # file; BROWSER_PROFILE is set
     local bin docker v env='' tmp="$1.tmp.$$"
     bin="$(broker_bin)" || return 1
     docker="$(type -P docker)" || docker='docker'
-    for v in DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG; do
+    for v in DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_TLS_VERIFY DOCKER_CERT_PATH; do
         if [ -n "${!v-}" ]; then env="$env<key>$v</key><string>$(xml_escape "${!v}")</string>"; fi
     done
     (
@@ -750,6 +750,7 @@ broker_plist() { # file; BROWSER_PROFILE is set
             printf '%s\n' '</array>'
             if [ -n "$env" ]; then printf '<key>EnvironmentVariables</key><dict>%s</dict>\n' "$env"; fi
             printf '%s\n' '<key>RunAtLoad</key><true/>' '<key>KeepAlive</key><false/>' \
+                '<key>ExitTimeOut</key><integer>30</integer>' \
                 '<key>ProcessType</key><string>Interactive</string>' \
                 '<key>LimitLoadToSessionType</key><string>Aqua</string>' '</dict></plist>'
         } > "$tmp"
@@ -757,10 +758,11 @@ broker_plist() { # file; BROWSER_PROFILE is set
 }
 
 # 0 when a broker answers; BROKER_PROBLEM then says why it cannot open a browser, if it cannot.
+# 2 when one runs but does not answer: it is starting, stopping or busy.
 broker_health() { # program
     local rc=0
     BROKER_PROBLEM="$("$1" health --state-dir "$BROKER_DIR" 2>&1 >/dev/null)" || rc=$?
-    case "$rc" in 0) BROKER_PROBLEM='' ;; 5) ;; *) return 1 ;; esac
+    case "$rc" in 0) BROKER_PROBLEM='' ;; 5) ;; 4) return 2 ;; *) return 1 ;; esac
 }
 
 # posh-codeWrapper.psm1: Start-CoderBrowserBroker. Returns 0 with a broker that answers, and
@@ -782,7 +784,17 @@ broker_start() {
         if [ "$i" -ge 125 ]; then BROKER_ERROR="another start is still running ($lock)"; return 1; fi
         sleep 0.2
     done
-    if ! broker_health "$bin"; then broker_launch "$bin" || rc=1; fi
+    # Launching boots the old job out, and its Edge windows with it. So never while one is alive.
+    for ((i = 0; i < 50; i++)); do
+        rc=0; broker_health "$bin" || rc=$?
+        if [ "$rc" != 2 ]; then break; fi
+        sleep 0.2
+    done
+    case "$rc" in
+        0) ;;
+        2) BROKER_ERROR='it is running but does not answer; coder broker stop ends it'; rc=1 ;;
+        *) rc=0; broker_launch "$bin" || rc=1 ;;
+    esac
     rmdir "$lock" 2>/dev/null || true
     return "$rc"
 }
@@ -823,6 +835,7 @@ broker_sync_all() { # [container]
         [ -n "$n" ] || continue
         broker_sync "$n" || { if [ "$n" = "${1:-}" ]; then rc=1; else note darkgray "  browser broker: $BROKER_ERROR"; fi; }
     done 3<<< "$(printf '%s\n%s\n' "$names" "${1:-}" | LC_ALL=C sort -u)"
+    BROKER_ERROR=''
     if [ "$rc" = 1 ]; then BROKER_ERROR="could not write /run/coder/broker.json in $1"; fi
     return "$rc"
 }
