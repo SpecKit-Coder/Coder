@@ -925,8 +925,19 @@ namespace CoderBroker
             closed = true;   // before the lock: a launch that holds it gives up
             lock (launchLock)
             {
-                if (Alive()) { try { Cdp("Browser.close", null, 3000); } catch (Exception) { } }
-                try { if (Proc != null && !Proc.WaitForExit(5000)) Proc.Kill(true); } catch (Exception) { }
+                // A browser killed while it writes can lose the user's sign-ins, so a slow one gets time, and is
+                // asked again. In all less than the 20 s `stop` waits and the 30 s launchd allows.
+                try
+                {
+                    var until = DateTime.UtcNow.AddSeconds(14);
+                    while (Proc != null && EdgePort > 0 && !Proc.HasExited && DateTime.UtcNow < until)
+                    {
+                        try { Cdp("Browser.close", null, 2000); } catch (Exception) { }
+                        Proc.WaitForExit(1000);
+                    }
+                    if (Proc != null && !Proc.HasExited) { Proc.Kill(true); Proc.WaitForExit(3000); }
+                }
+                catch (Exception) { }
                 Release();
             }
         }
