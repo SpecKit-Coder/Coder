@@ -7,28 +7,38 @@ namespace CoderBroker
 {
     /// <summary>
     /// The macOS host browser broker. dep/macos/bin/coder runs it through launchd.
-    /// Exit codes: 0 ok, 2 failed or bad arguments, 3 another broker holds the state folder.
+    /// Exit codes: 0 ok, 2 failed or bad arguments, 3 another broker holds the state folder (run,
+    /// rotate) or none answers (the others), 5 the broker runs but cannot open a browser (health).
     /// </summary>
     public static class Program
     {
         const string Usage =
             "usage: coder-browser-broker run --state-dir D [--port 19220] [--mode project|shared] [--docker PATH] [--browser PATH] [--cleanup-seconds 60]\n" +
-            "       coder-browser-broker rotate --state-dir D";
+            "       coder-browser-broker rotate|status|stop --state-dir D\n" +
+            "       coder-browser-broker health --state-dir D [--timeout-ms 500]\n" +
+            "       coder-browser-broker container-json NAME --state-dir D\n" +
+            "       coder-browser-broker open NAME --state-dir D [--harness] [--url-stdin]\n" +
+            "       coder-browser-broker forget NAME... --state-dir D";
 
         sealed class UsageError : Exception { public UsageError(string message) : base(message) { } }
 
-        /// <summary>--name value pairs, each of which the verb must know.</summary>
+        /// <summary>--name value pairs, each of which the verb must know, and names. The last of a repeated option wins.</summary>
         sealed class Options
         {
             readonly Dictionary<string, string> values = new Dictionary<string, string>();
-            public Options(string[] args, params string[] known)
+            public readonly List<string> Names = new List<string>();
+            /// <param name="names">How many names the verb takes; -1 is one or more.</param>
+            public Options(string[] args, int names, params string[] known)
             {
                 for (int i = 1; i < args.Length; i += 2)
                 {
+                    if (!args[i].StartsWith("--", StringComparison.Ordinal)) { Names.Add(args[i]); i--; continue; }
+                    if ((args[i] == "--harness" || args[i] == "--url-stdin") && Array.IndexOf(known, args[i]) >= 0) { values[args[i]] = "1"; i--; continue; }
                     if (Array.IndexOf(known, args[i]) < 0) throw new UsageError("unknown option " + args[i]);
                     if (i + 1 >= args.Length) throw new UsageError(args[i] + " needs a value");
                     values[args[i]] = args[i + 1];
                 }
+                if (names < 0 ? Names.Count == 0 : Names.Count != names) throw new UsageError(names == 0 ? "unexpected argument " + Names[0] : "a container name is required");
                 if (Text("--state-dir", "") == "") throw new UsageError("--state-dir is required");
             }
             public string Text(string name, string fallback) { string v; return values.TryGetValue(name, out v) ? v : fallback; }
@@ -50,8 +60,19 @@ namespace CoderBroker
             {
                 switch (args.Length == 0 ? "" : args[0])
                 {
-                    case "run": return Run(new Options(args, "--state-dir", "--port", "--mode", "--docker", "--browser", "--cleanup-seconds"));
-                    case "rotate": return Rotate(new Options(args, "--state-dir"));
+                    case "run": return Run(new Options(args, 0, "--state-dir", "--port", "--mode", "--docker", "--browser", "--cleanup-seconds"));
+                    case "rotate": return Rotate(new Options(args, 0, "--state-dir"));
+                    case "status": return new Client(new Options(args, 0, "--state-dir").StateDir).Status();
+                    case "stop": return new Client(new Options(args, 0, "--state-dir").StateDir).Stop();
+                    case "health": { var o = new Options(args, 0, "--state-dir", "--timeout-ms"); return new Client(o.StateDir).Health(o.Number("--timeout-ms", 500, 1, 60000)); }
+                    case "container-json": { var o = new Options(args, 1, "--state-dir"); return new Client(o.StateDir).ContainerJson(o.Names[0]); }
+                    case "forget": { var o = new Options(args, -1, "--state-dir"); return new Client(o.StateDir).Forget(o.Names); }
+                    case "open":
+                        {
+                            var o = new Options(args, 1, "--state-dir", "--harness", "--url-stdin");
+                            string url = o.Text("--url-stdin", null) != null ? Console.In.ReadToEnd().Trim() : null;
+                            return new Client(o.StateDir).Open(o.Names[0], o.Text("--harness", null) != null, url);
+                        }
                     default: throw new UsageError("unknown command");
                 }
             }

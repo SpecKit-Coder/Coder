@@ -663,7 +663,7 @@ namespace CoderBroker
         public readonly string Key, ProfileDir, BrowserPath;
         public Process Proc; public int EdgePort; public string BrowserWsPath; public string Version;
         readonly object launchLock = new object();
-        static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        static readonly HttpClient Http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
 
         public BrowserInstance(string key, string profileDir, string browserPath) { Key = key; ProfileDir = profileDir; BrowserPath = browserPath; }
 
@@ -722,6 +722,7 @@ namespace CoderBroker
             using (var cts = new CancellationTokenSource(timeoutMs))
             {
                 ws.Options.KeepAliveInterval = TimeSpan.Zero;
+                ws.Options.Proxy = null;
                 ws.ConnectAsync(new Uri("ws://127.0.0.1:" + EdgePort + BrowserWsPath), cts.Token).Wait();
                 var msg = new JsonObject { ["id"] = 1, ["method"] = method, ["params"] = parameters ?? new JsonObject() };
                 var b = Encoding.UTF8.GetBytes(msg.ToJsonString());
@@ -798,7 +799,7 @@ namespace CoderBroker
         readonly ConcurrentDictionary<string, ContainerState> containers = new ConcurrentDictionary<string, ContainerState>();
         readonly ManualResetEventSlim stopping = new ManualResetEventSlim(false);
         readonly object logLock = new object();
-        static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        static readonly HttpClient Http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(10) };
         LoopbackServer listener;
         public int BoundPort { get; private set; }
 
@@ -1158,6 +1159,7 @@ namespace CoderBroker
         {
             var edge = new ClientWebSocket();
             edge.Options.KeepAliveInterval = TimeSpan.Zero;
+            edge.Options.Proxy = null;
             try { await edge.ConnectAsync(new Uri(upstream), CancellationToken.None); }
             catch (Exception e) { throw new BrokerError(502, "upstream", "browser refused the CDP connection: " + e.Message); }
             WebSocket client;
