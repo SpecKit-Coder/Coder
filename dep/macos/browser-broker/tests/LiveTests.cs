@@ -218,7 +218,11 @@ public sealed class LiveTests : IClassFixture<LiveBroker>
     public void Requests_are_rate_limited_per_container()
     {
         b.Container("fast"); b.Container("calm");
-        Assert.Contains(429, Task.WhenAll(Enumerable.Range(0, 40).Select(_ => Task.Run(() => b.Call("GET", "/v1/sessions", "fast").Status))).Result);
+        // A few at a time: one by one is too slow for the 10 s window on a slow machine, and all at once leaves
+        // connections there without a thread to send on, which the broker drops after 10 s.
+        var seen = new System.Collections.Concurrent.ConcurrentBag<int>();
+        Parallel.For(0, 40, new ParallelOptions { MaxDegreeOfParallelism = 6 }, _ => seen.Add(b.Call("GET", "/v1/sessions", "fast").Status));
+        Assert.Contains(429, seen);
         Assert.Equal(200, b.Call("GET", "/v1/sessions", "calm").Status);
     }
 
