@@ -521,6 +521,13 @@ if (-not $liveBrowser) {
             Assert-Equal $brokerProc.Id $s.pid 'pid'; Assert-Equal $script:LivePort $s.port 'port'
         }
 
+        Test-Step 'live: every allowed Host reaches /health and another gets 421' {
+            foreach ($h in "127.0.0.1:$script:LivePort", "localhost:$script:LivePort", "host.docker.internal:$script:LivePort") {
+                Assert-Equal 200 (Invoke-Broker -Path '/health' -Extra @{ Host = $h }).Status "Host $h"
+            }
+            Assert-Equal 421 (Invoke-Broker -Path '/health' -Extra @{ Host = "evil.example:$script:LivePort" }).Status 'another Host'
+        }
+
         Test-Step 'live: a second broker on the same state folder exits at once (single instance)' {
             $p2 = Start-Process -PassThru -WindowStyle Hidden -FilePath $pwshExe -ArgumentList @(
                 '-NoProfile', '-NonInteractive', '-File', $entry, '-StateDirectory', $stateDir, '-Port', (Get-FreePort), '-Docker', $stub)

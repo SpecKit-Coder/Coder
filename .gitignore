@@ -22,3 +22,7 @@ playwright-report/
 # Plan-execution scratch: ledgers, per-task briefs and review diffs.
 # docs/tool-neovim.md already describes this directory as gitignored.
 .superpowers/
+
+# dep/macos/bin is source, so bin/ is ignored only where dotnet builds.
+dep/macos/browser-broker/bin/
+dep/macos/browser-broker/tests/bin/

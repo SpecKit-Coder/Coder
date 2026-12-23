@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -412,6 +413,244 @@ namespace CoderBroker
         public BrokerError(int status, string code, string message) : base(message) { Status = status; Code = code; }
     }
 
+    // ===================================================================== transport ==
+
+    /// <summary>
+    /// One request on its own connection. Strict on purpose: anything two parsers could read
+    /// differently (repeated security headers, chunked bodies, folded lines, bare CR or LF, escapes or
+    /// dot segments in the path) is refused before the broker's own checks see it.
+    /// </summary>
+    public sealed class HttpExchange
+    {
+        static readonly HashSet<string> Single = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "Host", "Origin", "Authorization", "X-Coder-Container", "Content-Length" };
+        static readonly System.Text.RegularExpressions.Regex Token = new System.Text.RegularExpressions.Regex("^[!#$%&'*+.^_`|~0-9A-Za-z-]+\\z");
+        static readonly System.Text.RegularExpressions.Regex PlainPath = new System.Text.RegularExpressions.Regex("^/[A-Za-z0-9/_.-]*\\z");
+
+        readonly Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        readonly Stream stream;
+        long unread;            // body bytes not read yet
+        bool answered;
+
+        public string Method { get; private set; }
+        public string RawTarget { get; private set; }
+        /// <summary>The target without its query string.</summary>
+        public string Path { get; private set; }
+
+        internal HttpExchange(Stream stream) { this.stream = stream; }
+
+        static BrokerError Bad(string what) { return new BrokerError(400, "bad-request", what); }
+
+        /// <summary>Request line and headers, without the final blank line. Throws BrokerError on anything irregular.</summary>
+        internal void Parse(string head)
+        {
+            var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            foreach (var l in lines) if (l.IndexOf('\r') >= 0 || l.IndexOf('\n') >= 0 || l.IndexOf('\0') >= 0) throw Bad("malformed line");
+            var first = lines[0].Split(' ');
+            if (first.Length != 3 || !Token.IsMatch(first[0]) || first[2] != "HTTP/1.1") throw Bad("malformed request line");
+            Method = first[0];
+            RawTarget = first[1];
+            int q = RawTarget.IndexOf('?');
+            Path = q < 0 ? RawTarget : RawTarget.Substring(0, q);
+            if (!PlainPath.IsMatch(Path) || Path.Split('/').Any(p => p == "." || p == "..")) throw Bad("malformed path");
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int colon = lines[i].IndexOf(':');
+                if (colon < 1 || !Token.IsMatch(lines[i].Substring(0, colon))) throw Bad("malformed header");
+                string name = lines[i].Substring(0, colon), value = lines[i].Substring(colon + 1).Trim(' ', '\t'), had;
+                if (!headers.TryGetValue(name, out had)) headers[name] = value;
+                else if (Single.Contains(name)) throw Bad("repeated " + name + " header");
+                else headers[name] = had + ", " + value;
+            }
+            if (Header("Transfer-Encoding") != null) throw new BrokerError(501, "transfer-encoding", "Transfer-Encoding is not supported; send Content-Length");
+            string length = Header("Content-Length");
+            if (length != null && (length.Length == 0 || length.Length > 15 || !length.All(c => c >= '0' && c <= '9'))) throw Bad("invalid Content-Length");
+            unread = length == null ? 0 : long.Parse(length);
+        }
+
+        /// <summary>A header's value, or null. Repeats of a header that may repeat are joined with a comma.</summary>
+        public string Header(string name) { string v; return headers.TryGetValue(name, out v) ? v : null; }
+
+        bool Lists(string name, string token)
+        {
+            return (Header(name) ?? "").Split(',').Any(t => t.Trim().Equals(token, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public bool IsWebSocketRequest { get { return Method == "GET" && Lists("Upgrade", "websocket") && Lists("Connection", "Upgrade"); } }
+
+        public string ReadBody(int max)
+        {
+            if (unread > max) throw new BrokerError(413, "too-large", "request body over " + max / 1024 + " KiB");
+            var b = new byte[unread];
+            int have = 0;
+            while (have < b.Length)
+            {
+                int n = stream.Read(b, have, b.Length - have);
+                if (n <= 0) throw Bad("the body is shorter than Content-Length");
+                have += n; unread -= n;
+            }
+            return Encoding.UTF8.GetString(b);
+        }
+
+        /// <summary>Sends the response. Only the first call does anything, and none after a WebSocket upgrade.</summary>
+        public void Json(int status, JsonNode body)
+        {
+            if (answered) return;
+            answered = true;
+            var b = Encoding.UTF8.GetBytes(body.ToJsonString());
+            var head = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + " " + (HttpStatusCode)status +
+                "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + b.Length + "\r\nConnection: close\r\n\r\n");
+            var all = new byte[head.Length + b.Length];
+            head.CopyTo(all, 0); b.CopyTo(all, head.Length);
+            try { stream.Write(all, 0, all.Length); stream.Flush(); } catch (Exception) { }
+        }
+
+        public async Task<WebSocket> AcceptWebSocketAsync(TimeSpan keepAlive)
+        {
+            string key = Header("Sec-WebSocket-Key") ?? "";
+            var raw = new byte[24]; int n;
+            if (!IsWebSocketRequest || Header("Sec-WebSocket-Version") != "13" || !Convert.TryFromBase64String(key, raw, out n) || n != 16)
+                throw new BrokerError(400, "websocket-required", "not a valid WebSocket upgrade");
+            string accept;
+            using (var sha = SHA1.Create())
+                accept = Convert.ToBase64String(sha.ComputeHash(Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+            answered = true;
+            var b = Encoding.ASCII.GetBytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+            await stream.WriteAsync(b, 0, b.Length);
+            return WebSocket.CreateFromStream(stream, true, null, keepAlive);
+        }
+    }
+
+    /// <summary>A network stream that first returns the bytes read past the headers: they belong to the body or the WebSocket.</summary>
+    sealed class PrefixedStream : Stream
+    {
+        readonly Stream inner; readonly byte[] prefix; int at;
+        public PrefixedStream(byte[] prefix, Stream inner) { this.prefix = prefix; this.inner = inner; }
+
+        int Take(Span<byte> to)
+        {
+            int n = Math.Min(to.Length, prefix.Length - at);
+            prefix.AsSpan(at, n).CopyTo(to);
+            at += n;
+            return n;
+        }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            return at < prefix.Length ? Take(buffer.AsSpan(offset, count)) : inner.Read(buffer, offset, count);
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default(CancellationToken))
+        {
+            return at < prefix.Length ? new ValueTask<int>(Take(buffer.Span)) : inner.ReadAsync(buffer, ct);
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+        {
+            return ReadAsync(new Memory<byte>(buffer, offset, count), ct).AsTask();
+        }
+        public override void Write(byte[] buffer, int offset, int count) { inner.Write(buffer, offset, count); }
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) { return inner.WriteAsync(buffer, offset, count, ct); }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default(CancellationToken)) { return inner.WriteAsync(buffer, ct); }
+        public override void Flush() { inner.Flush(); }
+        public override Task FlushAsync(CancellationToken ct) { return inner.FlushAsync(ct); }
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
+        public override bool CanRead { get { return true; } }
+        public override bool CanWrite { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+    }
+
+    /// <summary>
+    /// HTTP/1.1 on 127.0.0.1, one request per connection. Not HttpListener: outside Windows that
+    /// matches the Host header against its prefix and answers host.docker.internal with its own 404.
+    /// </summary>
+    public sealed class LoopbackServer
+    {
+        const int MaxHead = 16 * 1024, MaxConnections = 256, MaxDrain = 64 * 1024;
+        static readonly TimeSpan HeadTimeout = TimeSpan.FromSeconds(10);
+        readonly Func<HttpExchange, Task> handler;
+        TcpListener listener;
+        int connections;
+        volatile bool stopped;
+
+        public LoopbackServer(Func<HttpExchange, Task> handler) { this.handler = handler; }
+
+        /// <summary>False when the port is taken.</summary>
+        public bool TryStart(int port)
+        {
+            var l = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
+            try { l.Start(); }
+            catch (SocketException) { try { l.Stop(); } catch (Exception) { } return false; }
+            listener = l;
+            _ = Task.Run(AcceptLoop);
+            return true;
+        }
+
+        public void Stop() { stopped = true; if (listener != null) listener.Stop(); }
+
+        async Task AcceptLoop()
+        {
+            while (!stopped)
+            {
+                TcpClient c;
+                try { c = await listener.AcceptTcpClientAsync(); }
+                catch (Exception) { if (stopped) return; await Task.Delay(50); continue; }   // e.g. out of file handles
+                if (Interlocked.Increment(ref connections) > MaxConnections) { Interlocked.Decrement(ref connections); c.Dispose(); continue; }
+                _ = Task.Run(async () =>
+                {
+                    try { await Serve(c); }
+                    catch (Exception) { }
+                    finally { c.Dispose(); Interlocked.Decrement(ref connections); }
+                });
+            }
+        }
+
+        async Task Serve(TcpClient c)
+        {
+            c.NoDelay = true;
+            c.ReceiveTimeout = c.SendTimeout = 10000;      // synchronous body reads and responses
+            var net = c.GetStream();
+            var buf = new byte[MaxHead + 4];
+            int have = 0, end = -1;
+            using (var cts = new CancellationTokenSource(HeadTimeout))
+                while (end < 0 && have < buf.Length)
+                {
+                    int n = await net.ReadAsync(new Memory<byte>(buf, have, buf.Length - have), cts.Token);
+                    if (n == 0) return;
+                    int from = Math.Max(0, have - 3);
+                    have += n;
+                    int i = buf.AsSpan(from, have - from).IndexOf(new byte[] { 13, 10, 13, 10 });
+                    if (i >= 0) end = from + i;
+                }
+            int rest = end < 0 ? have : end + 4;
+            var x = new HttpExchange(new PrefixedStream(buf.AsSpan(rest, have - rest).ToArray(), net));
+            try
+            {
+                if (end < 0) throw new BrokerError(431, "headers-too-large", "request headers over 16 KiB");
+                x.Parse(Encoding.Latin1.GetString(buf, 0, end));
+            }
+            catch (BrokerError e)
+            {
+                x.Json(e.Status, new JsonObject { ["error"] = e.Code, ["message"] = e.Message });
+                await Drain(c, net);
+                return;
+            }
+            await handler(x);
+            await Drain(c, net);
+        }
+
+        // Closing a socket that still holds unread input resets it, and the client may lose the response.
+        static async Task Drain(TcpClient c, NetworkStream net)
+        {
+            c.Client.Shutdown(SocketShutdown.Send);
+            var b = new byte[4096];
+            int total = 0, n;
+            using (var cts = new CancellationTokenSource(1000))
+                while (total < MaxDrain && (n = await net.ReadAsync(new Memory<byte>(b), cts.Token)) > 0) total += n;
+        }
+    }
+
     public sealed class TargetSummary { public string Id, Type, Url, Title; }
 
     /// <summary>
@@ -560,7 +799,7 @@ namespace CoderBroker
         readonly ManualResetEventSlim stopping = new ManualResetEventSlim(false);
         readonly object logLock = new object();
         static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        HttpListener listener;
+        LoopbackServer listener;
         public int BoundPort { get; private set; }
 
         public BrokerServer(BrokerOptions options)
@@ -576,10 +815,8 @@ namespace CoderBroker
         {
             for (int i = 0; i < o.PortTries; i++)
             {
-                var l = new HttpListener();
-                l.Prefixes.Add("http://127.0.0.1:" + (o.Port + i) + "/");
-                try { l.Start(); listener = l; BoundPort = o.Port + i; break; }
-                catch (HttpListenerException) { try { l.Close(); } catch (Exception) { } }
+                var l = new LoopbackServer(Handle);
+                if (l.TryStart(o.Port + i)) { listener = l; BoundPort = o.Port + i; break; }
             }
             if (listener == null) throw new BrokerError(500, "no-port", "no free port in " + o.Port + "-" + (o.Port + o.PortTries - 1));
             Log("listening 127.0.0.1:" + BoundPort + " mode=" + o.Mode + (o.PolicyBlocked != null ? " policy-blocked" : ""));
@@ -589,26 +826,17 @@ namespace CoderBroker
         /// <summary>Serves until POST /v1/admin/shutdown, then closes the browsers it started.</summary>
         public void Run()
         {
-            var accept = Task.Run(AcceptLoop);
             var cleanup = new Timer(_ => { try { CleanupOnce(); } catch (Exception e) { Log("cleanup error " + e.GetType().Name + ": " + e.Message); } },
                                     null, o.CleanupSeconds * 1000, o.CleanupSeconds * 1000);
             stopping.Wait();
             cleanup.Dispose();
             Log("shutting down");
             foreach (var inst in instances.Values) inst.Close();
-            try { listener.Stop(); listener.Close(); } catch (Exception) { }
+            try { listener.Stop(); } catch (Exception) { }
         }
 
-        async Task AcceptLoop()
-        {
-            while (!stopping.IsSet)
-            {
-                HttpListenerContext ctx;
-                try { ctx = await listener.GetContextAsync(); }
-                catch (Exception) { if (stopping.IsSet) return; continue; }
-                _ = Task.Run(() => Handle(ctx));
-            }
-        }
+        /// <summary>Makes Run return, as POST /v1/admin/shutdown does.</summary>
+        public void Stop() { stopping.Set(); }
 
         // -------------------------------------------------------------------- helpers --
 
@@ -639,36 +867,7 @@ namespace CoderBroker
             return string.Join("/", parts);
         }
 
-        static void Json(HttpListenerContext ctx, int status, JsonNode body)
-        {
-            var b = Encoding.UTF8.GetBytes(body.ToJsonString());
-            try
-            {
-                ctx.Response.StatusCode = status;
-                ctx.Response.ContentType = "application/json; charset=utf-8";
-                ctx.Response.ContentLength64 = b.Length;
-                ctx.Response.OutputStream.Write(b, 0, b.Length);
-                ctx.Response.Close();
-            }
-            catch (Exception) { }
-        }
-
         static JsonObject Err(string code, string message) { return new JsonObject { ["error"] = code, ["message"] = message }; }
-
-        static string ReadBody(HttpListenerRequest req)
-        {
-            if (req.ContentLength64 > MaxBody) throw new BrokerError(413, "too-large", "request body over 16 KiB");
-            if (!req.HasEntityBody) return "";
-            var ms = new MemoryStream();
-            var buf = new byte[4096];
-            int n;
-            while ((n = req.InputStream.Read(buf, 0, buf.Length)) > 0)
-            {
-                ms.Write(buf, 0, n);
-                if (ms.Length > MaxBody) throw new BrokerError(413, "too-large", "request body over 16 KiB");
-            }
-            return Encoding.UTF8.GetString(ms.ToArray());
-        }
 
         static JsonObject ParseObject(string body)
         {
@@ -748,20 +947,19 @@ namespace CoderBroker
 
         // ---------------------------------------------------------------------- routing --
 
-        async Task Handle(HttpListenerContext ctx)
+        async Task Handle(HttpExchange ctx)
         {
-            var req = ctx.Request;
-            string path = req.Url.AbsolutePath, method = req.HttpMethod;
-            string host = req.Headers["Host"];
+            string path = ctx.Path, method = ctx.Method;
+            string host = ctx.Header("Host");
             int status = 500; string who = "-";
             try
             {
-                var g = Gate.Check(method, req.RawUrl, host, req.Headers["Origin"], req.Headers["Authorization"], req.Headers["X-Coder-Container"], BoundPort, o.Master);
+                var g = Gate.Check(method, ctx.RawTarget, host, ctx.Header("Origin"), ctx.Header("Authorization"), ctx.Header("X-Coder-Container"), BoundPort, o.Master);
                 who = g.Container ?? g.Role ?? "-";
-                if (g.Status != 200) { status = g.Status; Json(ctx, status, Err("refused", g.Reason)); return; }
+                if (g.Status != 200) { status = g.Status; ctx.Json(status, Err("refused", g.Reason)); return; }
                 if (g.Role != "public" && !limiter.Allow(g.Role == "admin" ? "admin" : g.Container, DateTime.UtcNow))
                 {
-                    status = 429; Json(ctx, status, Err("rate-limited", "more than 30 requests in 10 s")); return;
+                    status = 429; ctx.Json(status, Err("rate-limited", "more than 30 requests in 10 s")); return;
                 }
                 if (g.Role == "public") status = Health(ctx);
                 else if (g.Role == "admin") status = Admin(ctx, method, path);
@@ -772,17 +970,17 @@ namespace CoderBroker
             {
                 var be = e as BrokerError ?? (e is AggregateException ae ? ae.Flatten().InnerExceptions.OfType<BrokerError>().FirstOrDefault() : null);
                 status = be != null ? be.Status : 500;
-                Json(ctx, status, Err(be != null ? be.Code : "internal", be != null ? be.Message : e.GetType().Name + ": " + e.Message));
+                ctx.Json(status, Err(be != null ? be.Code : "internal", be != null ? be.Message : e.GetType().Name + ": " + e.Message));
             }
             finally { Log(method + " " + Template(path) + " " + who + " " + status); }
         }
 
-        int Health(HttpListenerContext ctx)
+        int Health(HttpExchange ctx)
         {
             var h = new JsonObject { ["ok"] = true, ["version"] = 1 };
             if (o.PolicyBlocked != null) { h["ok"] = false; h["reason"] = "policy"; h["detail"] = o.PolicyBlocked; }
             else if (o.BrowserPath == null) { h["ok"] = false; h["reason"] = "no-browser"; }
-            Json(ctx, 200, h);
+            ctx.Json(200, h);
             return 200;
         }
 
@@ -791,12 +989,12 @@ namespace CoderBroker
             if (o.PolicyBlocked != null) throw new BrokerError(503, "policy", o.PolicyBlocked);
         }
 
-        int Sessions(HttpListenerContext ctx, string name, string method, string path, string host)
+        int Sessions(HttpExchange ctx, string name, string method, string path, string host)
         {
             if (path == "/v1/sessions" && method == "POST")
             {
                 RequireUsable();
-                var body = ParseObject(ReadBody(ctx.Request));
+                var body = ParseObject(ctx.ReadBody(MaxBody));
                 var c = Container(name, false);
                 var inst = InstanceFor(c);
                 BrokerSession s = null;
@@ -815,7 +1013,7 @@ namespace CoderBroker
                 r["browser"] = inst.Version;
                 r["mode"] = o.Mode;
                 if (o.SiteBlocklist.Length > 0) r["policyWarning"] = "Edge blocks DevTools on: " + string.Join(", ", o.SiteBlocklist);
-                Json(ctx, 200, r);
+                ctx.Json(200, r);
                 return 200;
             }
             if (path == "/v1/sessions" && method == "GET")
@@ -826,7 +1024,7 @@ namespace CoderBroker
                 if (alive) Prune(c, inst);
                 var arr = new JsonArray();
                 foreach (var s in c.Sessions.Values.OrderBy(x => x.CreatedAt)) arr.Add(SessionJson(s));
-                Json(ctx, 200, new JsonObject {
+                ctx.Json(200, new JsonObject {
                     ["sessions"] = arr,
                     ["browser"] = new JsonObject { ["alive"] = alive, ["version"] = alive ? inst.Version : null, ["mode"] = o.Mode } });
                 return 200;
@@ -842,13 +1040,13 @@ namespace CoderBroker
                     try { inst.CloseTarget(s.TargetId); } catch (BrokerError) { }
                 c.Sessions.TryRemove(id, out s);
                 byte _; c.Allowed.TryRemove(s.TargetId, out _);
-                Json(ctx, 200, new JsonObject { ["closed"] = true });
+                ctx.Json(200, new JsonObject { ["closed"] = true });
                 return 200;
             }
             throw new BrokerError(405, "method", method + " " + path + " is not supported");
         }
 
-        int Admin(HttpListenerContext ctx, string method, string path)
+        int Admin(HttpExchange ctx, string method, string path)
         {
             if (path == "/v1/admin/status" && method == "GET")
             {
@@ -862,13 +1060,13 @@ namespace CoderBroker
                     var hs = new JsonArray(); foreach (var h in c.HarnessTargets.Keys) hs.Add(h);
                     cs.Add(new JsonObject { ["name"] = c.Name, ["hash"] = c.Hash, ["sessions"] = ss, ["harnessTargets"] = hs });
                 }
-                Json(ctx, 200, new JsonObject { ["mode"] = o.Mode, ["policy"] = o.PolicyBlocked, ["instances"] = inst, ["containers"] = cs });
+                ctx.Json(200, new JsonObject { ["mode"] = o.Mode, ["policy"] = o.PolicyBlocked, ["instances"] = inst, ["containers"] = cs });
                 return 200;
             }
             if (path == "/v1/admin/open" && method == "POST")
             {
                 RequireUsable();
-                var body = ParseObject(ReadBody(ctx.Request));
+                var body = ParseObject(ctx.ReadBody(MaxBody));
                 string name = (string)body["container"];
                 if (!Gate.ValidContainerName(name)) throw new BrokerError(400, "bad-container", "container is required");
                 var c = Container(name, true);
@@ -891,19 +1089,19 @@ namespace CoderBroker
                 if (harness) c.HarnessTargets.TryAdd(id, 0);
                 else r["sessionId"] = Register(c, id, "host").SessionId;
                 try { inst.Activate(id); } catch (BrokerError) { }
-                Json(ctx, 200, r);
+                ctx.Json(200, r);
                 return 200;
             }
             if (path.StartsWith("/v1/admin/containers/", StringComparison.Ordinal) && method == "DELETE")
             {
                 ContainerState c;
                 if (containers.TryGetValue(path.Substring("/v1/admin/containers/".Length), out c)) Forget(c);
-                Json(ctx, 200, new JsonObject { ["forgotten"] = c != null });
+                ctx.Json(200, new JsonObject { ["forgotten"] = c != null });
                 return 200;
             }
             if (path == "/v1/admin/shutdown" && method == "POST")
             {
-                Json(ctx, 200, new JsonObject { ["ok"] = true });
+                ctx.Json(200, new JsonObject { ["ok"] = true });
                 stopping.Set();
                 return 200;
             }
@@ -912,7 +1110,7 @@ namespace CoderBroker
 
         // ------------------------------------------------------------------------- cdp --
 
-        async Task<int> Cdp(HttpListenerContext ctx, string name, string path, string host)
+        async Task<int> Cdp(HttpExchange ctx, string name, string path, string host)
         {
             RequireUsable();
             var c = Container(name, false);
@@ -923,7 +1121,7 @@ namespace CoderBroker
             if (rest == "/json/version" || rest == "/json/version/")
             {
                 string body = await Http.GetStringAsync("http://127.0.0.1:" + inst.EdgePort + "/json/version");
-                Json(ctx, 200, JsonNode.Parse(Rewrite(body, inst.EdgePort, publicPrefix)));
+                ctx.Json(200, JsonNode.Parse(Rewrite(body, inst.EdgePort, publicPrefix)));
                 return 200;
             }
             if (rest == "/json" || rest == "/json/" || rest == "/json/list" || rest == "/json/list/")
@@ -932,7 +1130,7 @@ namespace CoderBroker
                 var keep = new JsonArray();
                 foreach (var t in all.ToList())
                     if (c.Allowed.ContainsKey((string)t["id"] ?? "")) keep.Add(JsonNode.Parse(Rewrite(t.ToJsonString(), inst.EdgePort, publicPrefix)));
-                Json(ctx, 200, keep);
+                ctx.Json(200, keep);
                 return 200;
             }
             if (rest.StartsWith("/json", StringComparison.Ordinal))
@@ -943,7 +1141,7 @@ namespace CoderBroker
                 bool browserLevel = rest.StartsWith("/devtools/browser/", StringComparison.Ordinal);
                 if (!browserLevel && !c.Allowed.ContainsKey(rest.Substring("/devtools/page/".Length)))
                     throw new BrokerError(403, "hidden-target", "that page is not one of this container's tabs");
-                if (!ctx.Request.IsWebSocketRequest) throw new BrokerError(400, "websocket-required", "CDP endpoints need a WebSocket upgrade");
+                if (!ctx.IsWebSocketRequest) throw new BrokerError(400, "websocket-required", "CDP endpoints need a WebSocket upgrade");
                 await Pump(ctx, c, "ws://127.0.0.1:" + inst.EdgePort + rest, browserLevel);
                 return 101;
             }
@@ -956,14 +1154,15 @@ namespace CoderBroker
                        .Replace("127.0.0.1:" + edgePort + "/devtools", publicPrefix + "/devtools");
         }
 
-        async Task Pump(HttpListenerContext ctx, ContainerState c, string upstream, bool filtered)
+        async Task Pump(HttpExchange ctx, ContainerState c, string upstream, bool filtered)
         {
             var edge = new ClientWebSocket();
             edge.Options.KeepAliveInterval = TimeSpan.Zero;
             try { await edge.ConnectAsync(new Uri(upstream), CancellationToken.None); }
             catch (Exception e) { throw new BrokerError(502, "upstream", "browser refused the CDP connection: " + e.Message); }
-            var wsCtx = await ctx.AcceptWebSocketAsync(null, 1 << 16, TimeSpan.FromSeconds(30));
-            var client = wsCtx.WebSocket;
+            WebSocket client;
+            try { client = await ctx.AcceptWebSocketAsync(TimeSpan.FromSeconds(30)); }
+            catch (Exception) { edge.Abort(); throw; }
             var clientGate = new SemaphoreSlim(1, 1); var edgeGate = new SemaphoreSlim(1, 1);
             var filter = filtered ? new TargetFilter(c.Allowed, id => Register(c, id, "agent")) : null;
 
@@ -971,7 +1170,7 @@ namespace CoderBroker
             {
                 foreach (var m in outs)
                 {
-                    var ws = m.To == Dest.Client ? (WebSocket)client : edge;
+                    var ws = m.To == Dest.Client ? client : (WebSocket)edge;
                     var g = m.To == Dest.Client ? clientGate : edgeGate;
                     await g.WaitAsync();
                     try { await ws.SendAsync(new ArraySegment<byte>(m.Data), WebSocketMessageType.Text, true, CancellationToken.None); }
