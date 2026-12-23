@@ -13,7 +13,9 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-15
+    # Intel: no arm64 runner has been available since 2026-12-22. Both programs are built here, but the live
+    # checks run only the Intel one; run check-macos-broker.sh on an Apple Silicon Mac before tagging.
+    runs-on: macos-15-intel
     permissions:
       contents: write
     steps:

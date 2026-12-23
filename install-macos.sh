@@ -122,7 +122,10 @@ broker_matches() { [ "$(shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1)" = "$bro
 broker_fetched=0
 install_broker() { # target file
     local f url
-    [ -n "$broker_version" ] || return 0
+    if [ -z "$broker_version" ]; then
+        if [ -n "$broker_file" ]; then say "no browser broker has been released for macOS yet; agents will use the container's headless Chromium"; fi
+        return 0
+    fi
     mkdir -p "$(dirname "$1")"
     for f in "$root"/*/libexec/coder-browser-broker; do
         if [ -f "$f" ] && broker_matches "$f"; then cp "$f" "$1"; chmod 755 "$1"; return 0; fi

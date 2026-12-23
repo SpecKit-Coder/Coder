@@ -772,7 +772,7 @@ broker_health() { # program
 broker_start() {
     local bin lock="$BROKER_DIR/start.lock" i rc=0
     BROKER_STARTED=0 BROKER_ERROR='' BROKER_PROBLEM=''
-    bin="$(broker_bin)" || { BROKER_ERROR='its program is not installed; run install-macos.sh again'; return 1; }
+    bin="$(broker_bin)" || { BROKER_ERROR='its program is not installed; install-macos.sh installs it, or says why it cannot'; return 1; }
     if broker_health "$bin"; then return 0; fi
     browser_profile || return 1
     ensure_state_dir
@@ -894,7 +894,7 @@ broker_command() { # [verb] [on|off]
         note green 'the browser broker no longer starts when you log in'
         return 0
     fi
-    bin="$(broker_bin)" || die 'the browser broker is not installed; run install-macos.sh again'
+    bin="$(broker_bin)" || die 'the browser broker is not installed; install-macos.sh installs it, or says why it cannot'
     case "$verb" in
         status)
             "$bin" status --state-dir "$BROKER_DIR" 2>/dev/null || rc=$?
