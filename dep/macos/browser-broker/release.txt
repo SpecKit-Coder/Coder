@@ -1,5 +1,5 @@
 # The macOS browser broker install-macos.sh fetches: release macos-broker-v<VERSION> of this
 # repository, and the SHA-256 of each file in it. An empty VERSION means none is published.
-VERSION=
-SHA256_ARM64=
-SHA256_X64=
+VERSION=1.0.1
+SHA256_ARM64=d2e29bfa74a27b3a3dd60803b3bf733b3cb8ea1ddbbecf4d82ef21f6c1bb4da8
+SHA256_X64=7d137fb962f0052bcc6a5c510dbba019535d500da717a25af1d10f29d8f84880
