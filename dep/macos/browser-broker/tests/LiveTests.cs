@@ -23,14 +23,15 @@ public sealed class LiveBroker : IDisposable
     static string Bin => Environment.GetEnvironmentVariable("CODER_BROKER_BIN") ?? Path.Combine(AppContext.BaseDirectory, "coder-browser-broker");
     readonly HttpClient http = new(new SocketsHttpHandler { UseProxy = false });
 
-    public LiveBroker()
+    public LiveBroker() : this(null) { }
+    internal LiveBroker(string browser)
     {
         string docker = Path.Combine(Root, "docker");
         File.WriteAllText(docker, "#!/bin/sh\n[ \"$1\" = inspect ] && cat \"" + Root + "/$2.json\" 2>/dev/null\n");
         File.SetUnixFileMode(docker, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var l = new TcpListener(IPAddress.Loopback, 0); l.Start(); int port = ((IPEndPoint)l.LocalEndpoint).Port; l.Stop();
         var psi = Psi("run", "--port", port.ToString(), "--docker", docker, "--cleanup-seconds", "1", "--browser",
-            Environment.GetEnvironmentVariable("CODER_TEST_BROWSER") ?? throw new InvalidOperationException("run dep/scripts/check-macos-broker.sh"));
+            browser ?? Environment.GetEnvironmentVariable("CODER_TEST_BROWSER") ?? throw new InvalidOperationException("run dep/scripts/check-macos-broker.sh"));
         // A proxy nobody answers on: nothing the broker does on loopback may go through it.
         foreach (var v in new[] { "http_proxy", "https_proxy", "all_proxy" }) psi.Environment[v] = "http://127.0.0.1:9";
         Broker = Process.Start(psi);
@@ -359,6 +360,18 @@ public sealed class LiveTests : IClassFixture<LiveBroker>
 public sealed class LiveStopTests
 {
     [Fact]
+    public void A_browser_that_is_slow_to_close_is_not_killed()
+    {
+        using var b = new LiveBroker(Path.Combine(AppContext.BaseDirectory, "slow-browser.py"));
+        b.Container("c");
+        b.Open("c");
+        int browser = (int)b.Instance("shared")["pid"];
+        Assert.Equal(0, b.Verb("stop").Exit);
+        Assert.False(Runs(browser), "the browser is still running");
+        Assert.True(File.Exists(Path.Combine(b.Dir, "profiles", "shared", "closed")), "the browser was killed");
+    }
+
+    [Fact]
     public void Nothing_reopens_a_browser_during_shutdown()
     {
         using var b = new LiveBroker();
@@ -368,7 +381,7 @@ public sealed class LiveStopTests
         var pollers = names.Select(n => Task.Run(() => { while (!Volatile.Read(ref done)) { try { b.Call("POST", "/v1/sessions", n, "{\"reuse\":true}"); } catch (Exception) { } Thread.Sleep(20); } })).ToArray();
         Thread.Sleep(100);
         using (var k = Process.Start("/bin/kill", new[] { "-TERM", b.Broker.Id.ToString() })) k.WaitForExit();
-        bool exited = b.Broker.WaitForExit(15000);
+        bool exited = b.Broker.WaitForExit(25000);
         Volatile.Write(ref done, true); Task.WaitAll(pollers);
         using var ps = Process.Start(new ProcessStartInfo("/bin/ps", "-axww -o pid=,command=") { RedirectStandardOutput = true });
         var left = ps.StandardOutput.ReadToEnd().Split('\n').Where(l => l.Contains("--user-data-dir=" + b.Dir) && !l.Contains("--type=")).ToList();
