@@ -26,6 +26,8 @@ namespace CoderBroker
 
         static int Fail(int code, string message) { Console.Error.WriteLine(message); return code; }
         static int NoBroker() { return Fail(NotRunning, "the browser broker is not running"); }
+        /// <summary>For a request without an answer: the lock says whether there is a broker at all.</summary>
+        int NoAnswer() { return HostState.IsHeld(dir, "broker") ? Fail(Busy, "the browser broker is running but does not answer") : NoBroker(); }
 
         /// <summary>The status and body of one request, or null when nothing answers in time.</summary>
         Tuple<int, JsonNode> Call(string method, string path, JsonNode body, int timeoutMs)
@@ -58,6 +60,24 @@ namespace CoderBroker
                 catch (Exception e) when (e is HttpRequestException || e is OperationCanceledException || e is JsonException) { return null; }
         }
 
+        /// <summary>
+        /// /health of a broker that is running, however slow the machine; null when none is, or it stays silent.
+        /// Without the lock nothing is asked: whatever answers on the port then is not the broker.
+        /// </summary>
+        JsonNode Running(int patienceMs = 10000)
+        {
+            var until = DateTime.UtcNow.AddMilliseconds(patienceMs);
+            while (HostState.IsHeld(dir, "broker"))
+            {
+                int left = (int)(until - DateTime.UtcNow).TotalMilliseconds;
+                if (left <= 0) break;
+                var h = HealthOf(left);
+                if (h != null) return h;
+                Thread.Sleep(100);
+            }
+            return null;
+        }
+
         /// <summary>Why a running broker cannot open a browser, or null.</summary>
         static string Problem(JsonNode health)
         {
@@ -69,7 +89,7 @@ namespace CoderBroker
         public int Health(int timeoutMs)
         {
             var h = HealthOf(timeoutMs);
-            if (h == null) return HostState.IsHeld(dir, "broker") ? Fail(Busy, "the browser broker is running but does not answer") : NoBroker();
+            if (h == null) return NoAnswer();
             Console.WriteLine(state.port);
             string problem = Problem(h);
             return problem == null ? Ok : Fail(Unusable, problem);
@@ -88,9 +108,9 @@ namespace CoderBroker
 
         public int Status()
         {
-            var h = HealthOf(500);
+            var h = Running();
             var s = h == null ? null : Call("GET", "/v1/admin/status", null, 10000);
-            if (s == null) return NoBroker();
+            if (s == null) return NoAnswer();
             if (s.Item1 != 200) return Fail(Failed, Message(s));
             Console.WriteLine("broker     127.0.0.1:" + state.port + "  pid " + state.pid + "  mode " + (string)s.Item2["mode"]);
             string problem = Problem(h);
@@ -110,24 +130,24 @@ namespace CoderBroker
             var body = new JsonObject { ["container"] = name };
             if (harness) body["harness"] = true;
             if (!string.IsNullOrEmpty(url)) body["url"] = url;
-            var r = HealthOf(500) == null ? null : Call("POST", "/v1/admin/open", body, 30000);
-            if (r == null) return NoBroker();
+            var r = Running() == null ? null : Call("POST", "/v1/admin/open", body, 60000);
+            if (r == null) return NoAnswer();
             return r.Item1 == 200 ? Ok : Fail(Failed, Message(r));
         }
 
         /// <summary>Teardown: closes the containers' tabs. Never fails; the broker notices a stopped container by itself.</summary>
         public int Forget(IEnumerable<string> names)
         {
-            if (HealthOf(500) != null)
-                foreach (var n in names.Where(Gate.ValidContainerName)) Call("DELETE", "/v1/admin/containers/" + n, null, 500);
+            if (Running(5000) != null)
+                foreach (var n in names.Where(Gate.ValidContainerName)) Call("DELETE", "/v1/admin/containers/" + n, null, 5000);
             return Ok;
         }
 
         /// <summary>Shuts the broker down and waits until it has let go of its state folder.</summary>
         public int Stop()
         {
-            var r = HealthOf(500) == null ? null : Call("POST", "/v1/admin/shutdown", null, 5000);
-            if (r == null) return NoBroker();
+            var r = Running() == null ? null : Call("POST", "/v1/admin/shutdown", null, 5000);
+            if (r == null) return NoAnswer();
             if (r.Item1 != 200) return Fail(Failed, Message(r));
             var until = DateTime.UtcNow.AddSeconds(20);
             while (DateTime.UtcNow < until)

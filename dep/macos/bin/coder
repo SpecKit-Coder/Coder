@@ -875,7 +875,8 @@ broker_forget() { # container...
 broker_stop() { # program; 3 when none was running
     local rc=0 err
     err="$("$1" stop --state-dir "$BROKER_DIR" 2>&1)" || rc=$?
-    launchctl bootout "gui/$UID/$BROKER_LABEL" >/dev/null 2>&1 || true
+    # One that does not answer (4) is stopped by launchd instead.
+    if launchctl bootout "gui/$UID/$BROKER_LABEL" >/dev/null 2>&1 && [ "$rc" = 4 ]; then rc=0; fi
     case "$rc" in 0|3) return "$rc" ;; *) die "coder broker: $err" ;; esac
 }
 

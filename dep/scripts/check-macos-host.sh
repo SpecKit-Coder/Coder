@@ -832,7 +832,7 @@ case "$1" in
     health) [ -z "${BUSY:-}" ] || exit 4; [ -f "$HOME/up" ] || exit 3; echo 19220; [ -z "${PROBLEM:-}" ] || { echo "$PROBLEM" >&2; exit 5; } ;;
     container-json) echo "{\"container\":\"$2\",\"token\":\"SECRET-$2\"}" ;;
     open) cat > "$HOME/open.stdin" ;;
-    stop) [ -f "$HOME/up" ] || exit 3; rm -f "$HOME/up" ;;
+    stop) [ -z "${BUSY:-}" ] || exit 4; [ -f "$HOME/up" ] || exit 3; rm -f "$HOME/up" ;;
     status) [ -f "$HOME/up" ] || exit 3; echo 'broker     127.0.0.1:19220' ;;
 esac
 exit 0
@@ -946,6 +946,7 @@ got="$(grep -oE '^(broker (stop|rotate|container-json)|launchctl bootstrap)' "$B
 [ "$got" = 'broker stop,broker rotate,launchctl bootstrap,broker container-json,' ] || bad "coder broker rotate ran: $got ($out)"
 out="$(bcmd 'broker stop')"; case "$out" in *'browser broker stopped'*) ;; *) bad "coder broker stop: $out" ;; esac
 [ "$(calls "launchctl bootout gui/$(id -u)/$label")" -ge 1 ] || bad "coder broker stop left the launchd job loaded"
+out="$(bcmd 'broker stop' BUSY=1)"; case "$out" in *'browser broker stopped'*) ;; *) bad "coder broker stop, no answer: $out" ;; esac
 for v in 'broker nonsense' 'broker autostart' 'broker autostart maybe'; do
     check
     out="$(bcmd "$v")" && bad "coder $v succeeded"

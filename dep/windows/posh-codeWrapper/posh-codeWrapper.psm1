@@ -1759,7 +1759,7 @@ function Invoke-Coder {
                         if ($u -and $u -ne 'unsupported') { $hb.url = $u }
                         $hb
                     }
-            $r = Invoke-CoderBrokerApi -State $b.State -Method POST -Path '/v1/admin/open' -Body $body -TimeoutMs 30000
+            $r = Invoke-CoderBrokerApi -State $b.State -Method POST -Path '/v1/admin/open' -Body $body -TimeoutMs 60000
             if ($r.Status -ne 200) {
                 $why = if ($r.Json -and $r.Json.PSObject.Properties['message']) { $r.Json.message } else { "HTTP $($r.Status)" }
                 throw "the browser broker could not open the tab: $why"
