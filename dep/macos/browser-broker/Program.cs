@@ -83,12 +83,17 @@ namespace CoderBroker
             using (var held = HostState.TryLock(dir, "broker"))
             {
                 if (held == null) return Held(dir);
+                // --browser names the program itself, so there is no managed policy to look up for it.
+                var browser = o.Text("--browser", null) != null ? new BrowserChoice { Path = o.Text("--browser", null) } : HostBrowser.Find(HostBrowser.AppRoots());
+                var policy = browser != null && browser.PolicyDomain != null ? HostBrowser.ReadPolicy(browser.PolicyDomain, HostBrowser.ManagedRoots()) : new PolicyFinding();
                 var server = new BrokerServer(new BrokerOptions
                 {
                     Port = port,
                     Master = HostState.Initialize(dir).masterToken,
                     StateDirectory = dir,
-                    BrowserPath = o.Text("--browser", null),
+                    BrowserPath = browser != null ? browser.Path : null,
+                    PolicyBlocked = policy.Blocked,
+                    SiteBlocklist = policy.SiteBlocklist,
                     LogPath = Path.Combine(dir, "broker.log"),
                     Mode = mode,
                     Inspect = ContainerResolver.Docker(o.Text("--docker", "docker")),
