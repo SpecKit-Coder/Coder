@@ -800,6 +800,184 @@ check
 got="$(drv 'printf "%s %s %s" "$(norm_opt --isolate-node-modules)" "$(norm_opt -IsolateNodeModules)" "$(norm_opt -WhatIf)"')"
 [ "$got" = 'isolatenodemodules isolatenodemodules whatif' ] || bad "norm_opt: $got"
 
+# ----------------------------------------------------------- browser broker ---
+# The driver's half of the host browser broker, with launchctl, docker and the broker's own program
+# stubbed: each records its argv in $HOME/calls. `bootstrap` creates $HOME/up, and the stub broker
+# answers health while it exists. The program itself is checked by check-macos-broker.sh.
+stubs="$tmp/broker-stubs"; mkdir -p "$stubs"
+cat > "$stubs/launchctl" <<'STUB'
+#!/bin/bash
+echo "launchctl $*" >> "$HOME/calls"
+case "$1" in
+    bootstrap) [ -z "${BOOTSTRAP_FAILS:-}" ] || exit 5; touch "$HOME/up" ;;
+esac
+STUB
+cat > "$stubs/docker" <<'STUB'
+#!/bin/bash
+echo "docker $*" >> "$HOME/calls"
+case "$1" in
+    ps) [ -n "${RUNNING:-}" ] && printf '%s\n' $RUNNING ;;
+    inspect) case "$*" in *State.Status*) echo running ;; *harness.port*) echo 26001 ;; *) exit 1 ;; esac ;;
+    exec) case "$*" in
+              *'cat > /run/coder/broker.json'*) [ -z "${EXEC_FAILS:-}" ] || exit 1; cat >> "$HOME/stdin" ;;
+              *' url') echo 'http://127.0.0.1:26001/?token=HARNESSTOKEN' ;;
+          esac ;;
+esac
+exit 0
+STUB
+cat > "$stubs/broker" <<'STUB'
+#!/bin/bash
+echo "broker $*" >> "$HOME/calls"
+case "$1" in
+    health) [ -f "$HOME/up" ] || exit 3; echo 19220; [ -z "${PROBLEM:-}" ] || { echo "$PROBLEM" >&2; exit 5; } ;;
+    container-json) echo "{\"container\":\"$2\",\"token\":\"SECRET-$2\"}" ;;
+    open) cat > "$HOME/open.stdin" ;;
+    stop) [ -f "$HOME/up" ] || exit 3; rm -f "$HOME/up" ;;
+    status) [ -f "$HOME/up" ] || exit 3; echo 'broker     127.0.0.1:19220' ;;
+esac
+exit 0
+STUB
+chmod 755 "$stubs"/*
+
+# A snippet with the driver sourced, the stubs first on PATH and a HOME of its own (BHOME).
+bnum=0
+bnew() { bnum=$((bnum + 1)); BHOME="$tmp/broker-home$bnum"; mkdir -p "$BHOME"; : > "$BHOME/calls"; }
+brk() { # snippet [NAME=value...]
+    local snippet="$1"; shift
+    env -i HOME="$BHOME" PATH="$stubs:/usr/bin:/bin:/usr/sbin:/sbin" CODER_BROKER_BIN="$stubs/broker" "$@" \
+        /bin/bash -c 'source "$0" || exit 99; DOTENV_LINES=""; '"$snippet" "$driver" 2>&1
+}
+calls() { grep -c -- "$1" "$BHOME/calls" || true; }
+label='com.speckit-coder.browser-broker'
+
+check; bnew
+out="$(brk 'broker_connect c1; echo "rc=$?"' CODER_BROWSER=local)"
+[ "$out" = 'rc=0' ] && [ ! -s "$BHOME/calls" ] || bad "CODER_BROWSER=local still used the broker: $out $(cat "$BHOME/calls")"
+
+# A Mac without the program is not told so at every start, unless it asked for the host browser.
+check; bnew
+out="$(brk 'broker_connect c1; echo "rc=$?"' CODER_BROKER_BIN=/nonexistent)"
+[ "$out" = 'rc=0' ] || bad "a missing broker program in auto mode: $out"
+out="$(brk 'broker_connect c1; echo "rc=$?"' CODER_BROKER_BIN=/nonexistent CODER_BROWSER=host)"
+case "$out" in *'agents will use local headless Chromium'*'rc=0') ;; *) bad "a missing broker program in host mode: $out" ;; esac
+
+# Every failure is one line and never fails the start.
+for v in BOOTSTRAP_FAILS=1 EXEC_FAILS=1 CODER_BROWSER=nonsense CODER_BROWSER_PROFILE=nonsense 'PROBLEM=policy (blocked)'; do
+    check; bnew
+    out="$(brk 'sleep() { :; }; broker_connect c1; echo "rc=$?"' "$v" RUNNING=c1)"
+    [ "$(printf '%s\n' "$out" | grep -c 'local headless Chromium')" = 1 ] || bad "$v: expected one line about headless Chromium, got: $out"
+    case "$out" in *'rc=0') ;; *) bad "$v: broker_connect failed the start: $out" ;; esac
+    [ ! -d "$BHOME/.config/coder/browser/start.lock" ] || bad "$v: the start lock was left behind"
+done
+
+check; bnew
+out="$(brk 'broker_connect c1; echo "rc=$?"' 'RUNNING=c1 c2')"
+[ "$(cat "$BHOME/stdin" 2>/dev/null)" = '{"container":"c1","token":"SECRET-c1"}
+{"container":"c2","token":"SECRET-c2"}' ] || bad "a broker start must sync every running container once: $(cat "$BHOME/stdin" 2>/dev/null)"
+if grep -q SECRET "$BHOME/calls"; then bad "a container token was passed as an argument"; fi
+grep -q "^launchctl bootstrap gui/$(id -u) $BHOME/.config/coder/browser/broker.plist\$" "$BHOME/calls" || bad "launchctl was not asked to start the broker: $(grep launchctl "$BHOME/calls")"
+check
+: > "$BHOME/stdin"
+brk 'broker_connect c2' 'RUNNING=c1 c2' >/dev/null
+[ "$(cat "$BHOME/stdin")" = '{"container":"c2","token":"SECRET-c2"}' ] || bad "with the broker running only the named container is synced: $(cat "$BHOME/stdin")"
+[ "$(calls 'launchctl bootstrap')" = 1 ] || bad "a running broker was started again"
+
+# The write into the container is the psm1's own command.
+if [ -f "$module" ]; then
+    check
+    want="$(sed -n "s/.*docker exec -i -u coder \$Name sh -c '\(.*\)' 2>\$null.*/\1/p" "$module")"
+    got="$(drv 'printf "%s" "$BROKER_SYNC_COMMAND"')"
+    if [ -z "$want" ] || [ "$want" != "$got" ]; then bad "the broker.json command differs: psm1 '$want', driver '$got'"; fi
+fi
+
+# launchd inherits nothing from the shell, so docker's own settings go into the plist - and only those.
+check; bnew
+odd="$tmp/a & <b> home"; mkdir -p "$odd"
+plist="$odd/broker.plist"
+brk 'BROKER_DIR="$ODD"; BROWSER_PROFILE=shared; broker_plist "$ODD/broker.plist"' "ODD=$odd" DOCKER_HOST='unix:///x&y.sock' CODER_LLM_KEYS=k GIT_PERSONAL_ACCESS_TOKEN=g
+plutil -lint "$plist" >/dev/null 2>&1 || bad "the launchd plist is not valid: $(cat "$plist" 2>/dev/null)"
+[ "$(plutil -extract EnvironmentVariables xml1 -o - "$plist" 2>/dev/null | grep -c '<key>')" = 1 ] || bad "the plist's environment is not DOCKER_HOST alone"
+[ "$(plutil -extract EnvironmentVariables.DOCKER_HOST raw -o - "$plist" 2>/dev/null)" = 'unix:///x&y.sock' ] || bad "DOCKER_HOST did not reach the plist"
+[ "$(plutil -extract Label raw -o - "$plist" 2>/dev/null)" = "$label" ] || bad "the plist's label is wrong"
+[ "$(stat -f %Lp "$plist" 2>/dev/null)" = 600 ] || bad "the plist is not owner-only"
+got="$(plutil -extract ProgramArguments json -o - "$plist" 2>/dev/null | sed 's|\\/|/|g')"
+want="[\"$stubs/broker\",\"run\",\"--state-dir\",\"$odd\",\"--port\",\"19220\",\"--mode\",\"shared\",\"--docker\",\"$stubs/docker\"]"
+[ "$got" = "$want" ] || bad "ProgramArguments: $got, expected $want"
+check
+brk 'BROWSER_PROFILE=project; mkdir -p "$BROKER_DIR"; broker_plist "$BROKER_DIR/p"' >/dev/null
+if grep -q EnvironmentVariables "$BHOME/.config/coder/browser/p"; then bad "the plist has an environment although no docker variable is set"; fi
+
+# Two terminals at once: one broker, and both succeed.
+check; bnew
+brk 'broker_start; echo "rc=$?"' > "$BHOME/one" & p1=$!
+brk 'broker_start; echo "rc=$?"' > "$BHOME/two" & p2=$!
+wait "$p1" "$p2"
+[ "$(cat "$BHOME/one" "$BHOME/two")" = 'rc=0
+rc=0' ] || bad "parallel starts: $(cat "$BHOME/one" "$BHOME/two")"
+[ "$(calls 'launchctl bootstrap')" = 1 ] || bad "parallel starts ran launchctl bootstrap $(calls 'launchctl bootstrap') times"
+
+check; bnew
+mkdir -p "$BHOME/.config/coder/browser/start.lock"; touch -t 202001010000 "$BHOME/.config/coder/browser/start.lock"
+out="$(brk 'broker_start; echo "rc=$?"')"
+[ "$out" = 'rc=0' ] || bad "a stale start lock blocks the broker: $out"
+
+# --- the commands
+bcmd() { brk 'coder_main '"$1" "${@:2}"; }
+check; bnew
+out="$(bcmd 'broker')" ; case "$out" in *'not running'*) ;; *) bad "coder broker with none running: $out" ;; esac
+out="$(bcmd 'broker start')"; case "$out" in *'browser broker started'*) ;; *) bad "coder broker start: $out" ;; esac
+out="$(bcmd 'broker start')"; case "$out" in *'already running'*) ;; *) bad "a second coder broker start: $out" ;; esac
+out="$(bcmd 'broker status')"; case "$out" in *127.0.0.1:19220*) ;; *) bad "coder broker status: $out" ;; esac
+check
+: > "$BHOME/calls"; out="$(bcmd 'broker rotate' RUNNING=c9)"
+got="$(grep -oE '^(broker (stop|rotate|container-json)|launchctl bootstrap)' "$BHOME/calls" | tr '\n' ',')"
+[ "$got" = 'broker stop,broker rotate,launchctl bootstrap,broker container-json,' ] || bad "coder broker rotate ran: $got ($out)"
+out="$(bcmd 'broker stop')"; case "$out" in *'browser broker stopped'*) ;; *) bad "coder broker stop: $out" ;; esac
+[ "$(calls "launchctl bootout gui/$(id -u)/$label")" -ge 1 ] || bad "coder broker stop left the launchd job loaded"
+for v in 'broker nonsense' 'broker autostart' 'broker autostart maybe'; do
+    check
+    out="$(bcmd "$v")" && bad "coder $v succeeded"
+    case "$out" in *'usage: coder broker status|stop|start|rotate|autostart on|off'*) ;; *) bad "coder $v: $out" ;; esac
+done
+
+check; bnew
+agent="$BHOME/Library/LaunchAgents/$label.plist"
+bcmd 'broker autostart on' >/dev/null
+plutil -lint "$agent" >/dev/null 2>&1 || bad "autostart on wrote no valid $agent"
+[ "$(calls launchctl)" = 0 ] || bad "autostart on touched the running broker"
+printf 'stale' > "$agent"; bcmd 'broker start' >/dev/null
+plutil -lint "$agent" >/dev/null 2>&1 || bad "a broker start did not refresh the autostart file"
+bcmd 'broker autostart off' >/dev/null
+[ ! -e "$agent" ] || bad "autostart off left $agent"
+
+check; bnew; mkdir -p "$BHOME/proj"
+out="$(bcmd "browser --path '$BHOME/proj'")"
+[ "$(cat "$BHOME/open.stdin" 2>/dev/null)" = 'http://127.0.0.1:26001/?token=HARNESSTOKEN' ] || bad "coder browser did not open the Harness: $out"
+grep -q '^broker open .* --harness --url-stdin$' "$BHOME/calls" || bad "coder browser: $(grep 'broker open' "$BHOME/calls")"
+if grep -q HARNESSTOKEN "$BHOME/calls"; then bad "the Harness token was passed as an argument"; fi
+bcmd "browser https://example.org/a --path '$BHOME/proj'" >/dev/null
+[ "$(cat "$BHOME/open.stdin")" = 'https://example.org/a' ] || bad "coder browser URL opened $(cat "$BHOME/open.stdin")"
+if grep '^broker open' "$BHOME/calls" | tail -n 1 | grep -q -- --harness; then bad "coder browser URL opened it as the Harness"; fi
+out="$(bcmd "browser --path '$BHOME/proj'" 'PROBLEM=no-browser')" && bad "coder browser succeeded without a browser"
+case "$out" in *'cannot open Edge: no-browser'*) ;; *) bad "coder browser without a browser: $out" ;; esac
+
+# --- teardown tells the broker, so it closes the containers' tabs at once
+for v in stop clean; do
+    check; bnew; mkdir -p "$BHOME/proj"
+    bcmd "$v --path '$BHOME/proj'" >/dev/null
+    grep -qE '^broker forget coder-proj-[0-9a-f]+ ' "$BHOME/calls" || bad "coder $v did not call forget: $(grep broker "$BHOME/calls")"
+done
+check; bnew
+brk 'coder_containers() { printf "i1|n1|running|Up\ni2|n2|exited|Exited\n"; }; RESULTS="" STOP_SUMMARY=""; stop_containers 1 0 0 1; stop_containers 1 0 0 0' >/dev/null
+[ "$(grep '^broker forget' "$BHOME/calls")" = "broker forget n1 --state-dir $BHOME/.config/coder/browser" ] || bad "killcoder's forget: $(grep '^broker' "$BHOME/calls")"
+check; bnew
+brk 'broker_forget c1; echo "rc=$?"' CODER_BROKER_BIN=/nonexistent | grep -qx 'rc=0' || bad "teardown fails without the broker program"
+
+if [ -f "$repo/dep/linux/bin/coder" ]; then
+    check
+    grep -q 'browser|broker) die' "$repo/dep/linux/bin/coder" || bad "the Linux driver no longer refuses browser and broker"
+fi
+
 # ------------------------------------------------------------------ install ---
 version="$(sed -n "s/^CODER_VERSION='\([^']*\)'.*/\1/p" "$driver" | head -n 1)"
 
