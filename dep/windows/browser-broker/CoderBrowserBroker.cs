@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -212,18 +213,95 @@ namespace CoderBroker
     }
 
     /// <summary>
+    /// Which CDP commands a container may send at all. Edge runs as the user, so a tab on a file: URL, or
+    /// a command that takes a path, would read the user's own files, the broker's token among them. A web
+    /// page cannot open a file: URL by itself; only the commands here can.
+    /// </summary>
+    public static class CommandPolicy
+    {
+        static readonly HashSet<string> TargetMethods = new HashSet<string> {
+            "Target.attachToTarget", "Target.activateTarget", "Target.closeTarget", "Target.getTargetInfo", "Target.detachFromTarget",
+            "Target.createTarget", "Target.getTargets", "Target.attachToBrowserTarget", "Target.setAutoAttach", "Target.setDiscoverTargets",
+            "Target.createBrowserContext", "Target.disposeBrowserContext", "Target.getBrowserContexts" };
+        static readonly HashSet<string> Refused = new HashSet<string> {
+            "DOM.setFileInputFiles", "Page.handleFileChooser",                 // host files into a page
+            "Browser.close", "Browser.crash", "Browser.crashGpuProcess" };     // the window is not only the container's
+        static readonly HashSet<string> TakesUrl = new HashSet<string> {
+            "Target.createTarget", "Page.navigate", "Fetch.continueRequest", "Network.continueInterceptedRequest", "Network.loadNetworkResource" };
+        static readonly System.Text.RegularExpressions.Regex Web = new System.Text.RegularExpressions.Regex(
+            "^(https?://|data:|blob:https?://|about:blank(\\z|[?#]))", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        /// <summary>Web pages, data: and about:blank. Exact prefixes, so no spelling the browser would tidy up gets by.</summary>
+        public static bool AllowedUrl(string url) { return string.IsNullOrEmpty(url) || Web.IsMatch(url); }
+
+        /// <summary>
+        /// Throws unless the message is one JSON object that names each of its fields, and each of its
+        /// params, once: with two of a name, this filter and the browser could act on different ones.
+        /// </summary>
+        public static void RequireUnambiguous(byte[] data)
+        {
+            var r = new Utf8JsonReader(data);
+            var top = new HashSet<string>(); var inner = new HashSet<string>();
+            string field = null;
+            if (!r.Read() || r.TokenType != JsonTokenType.StartObject) throw new JsonException("not an object");
+            while (r.Read())
+            {
+                if (r.TokenType != JsonTokenType.PropertyName || r.CurrentDepth > 2) continue;
+                string name = r.GetString();
+                if (r.CurrentDepth == 1) field = name;
+                if (r.CurrentDepth == 1 ? !top.Add(name) : field == "params" && !inner.Add(name)) throw new JsonException("repeated field " + name);
+            }
+        }
+
+        /// <summary>Null when the command may go on, perhaps rewritten, else why not.</summary>
+        public static string Check(string method, ref byte[] data)
+        {
+            if (method == null) return "a command needs a method (refused by coder broker)";
+            if (Refused.Contains(method) || method.StartsWith("Extensions.", StringComparison.Ordinal) || method.StartsWith("PWA.", StringComparison.Ordinal)
+                || (method.StartsWith("Target.", StringComparison.Ordinal) && !TargetMethods.Contains(method)))
+                return method + " is refused by coder broker";
+            if (TakesUrl.Contains(method))
+            {
+                var url = JsonNode.Parse(data)["params"]?["url"];
+                if (url != null && !AllowedUrl((string)url)) return "only http, https, data and about:blank URLs can be opened (refused by coder broker)";
+            }
+            else if (method == "Input.dispatchDragEvent")
+            {
+                var files = JsonNode.Parse(data)["params"]?["data"]?["files"];
+                if (files != null) return "dragging host files is refused by coder broker";
+            }
+            else if (method == "Browser.setDownloadBehavior" || method == "Page.setDownloadBehavior")
+            {
+                // Playwright sends its own container's folder on every connection. Downloads go where the user's browser puts them.
+                var msg = JsonNode.Parse(data);
+                var p = msg["params"] as JsonObject;
+                if (p != null && p.ContainsKey("downloadPath"))
+                {
+                    p.Remove("downloadPath");
+                    p["behavior"] = "default";
+                    data = Encoding.UTF8.GetBytes(msg.ToJsonString());
+                }
+            }
+            return null;
+        }
+    }
+
+    /// <summary>
     /// The access boundary between one container's CDP connection and a shared Edge instance.
     /// The container sees only page targets in <c>allowed</c> (tabs the broker opened for it), tabs it
     /// creates itself, and popups of those; the harness tab, the user's tabs and extension targets stay
     /// invisible and untouchable. Pure: every call returns the messages to send, in order.
-    /// Rules are applied to browser-level traffic: the root connection and any session attached to the
-    /// browser target. Proven against Playwright 1.56 and Edge 159 in Phase 0 (P5).
+    /// Target.* is checked on every session: a page's session answers it too, for every target there is.
+    /// Commands that would read the host's files, or reach past the browser, are refused by CommandPolicy.
+    /// Proven against Playwright 1.56 and Edge 159.
     /// </summary>
     public sealed class TargetFilter
     {
         public const long ProxyIdBase = 2000000000;
         static readonly HashSet<string> Guarded = new HashSet<string> {
-            "Target.attachToTarget", "Target.activateTarget", "Target.closeTarget", "Target.getTargetInfo", "Target.exposeDevToolsProtocol" };
+            "Target.attachToTarget", "Target.activateTarget", "Target.closeTarget", "Target.getTargetInfo" };
+
+        static readonly HashSet<string> OwnParts = new HashSet<string> { "iframe", "worker", "shared_worker", "service_worker", "worklet" };
 
         readonly ConcurrentDictionary<string, byte> allowed;
         readonly Action<string> onAdopted;
@@ -235,12 +313,15 @@ namespace CoderBroker
         long proxyId = ProxyIdBase;
         readonly object gate = new object();
 
-        public TargetFilter(ConcurrentDictionary<string, byte> allowed, Action<string> onAdopted)
+        readonly bool pageSocket;      // the connection is one page's own, not the browser's
+
+        public TargetFilter(ConcurrentDictionary<string, byte> allowed, Action<string> onAdopted) : this(allowed, onAdopted, false) { }
+        public TargetFilter(ConcurrentDictionary<string, byte> allowed, Action<string> onAdopted, bool pageSocket)
         {
-            this.allowed = allowed; this.onAdopted = onAdopted;
+            this.allowed = allowed; this.onAdopted = onAdopted; this.pageSocket = pageSocket;
         }
 
-        bool BrowserLevel(string sessionId) { return sessionId == null || browserSessions.Contains(sessionId); }
+        bool BrowserLevel(string sessionId) { return sessionId == null ? !pageSocket : browserSessions.Contains(sessionId); }
         static string Key(string sessionId, long id) { return (sessionId ?? "") + ":" + id; }
         static byte[] Bytes(JsonNode n) { return Encoding.UTF8.GetBytes(n.ToJsonString()); }
 
@@ -287,23 +368,28 @@ namespace CoderBroker
             lock (gate)
             {
                 var o = new List<Outgoing>();
+                CommandPolicy.RequireUnambiguous(data);
                 long id; string method, sessionId;
                 Peek(data, out id, out method, out sessionId);
-                if (method != null && method.StartsWith("Target.", StringComparison.Ordinal) && BrowserLevel(sessionId))
+                string refused = CommandPolicy.Check(method, ref data);
+                if (refused == null && method != null && method.StartsWith("Target.", StringComparison.Ordinal))
                 {
-                    var msg = JsonNode.Parse(data);
-                    string target = (string)msg["params"]?["targetId"];
+                    string target = (string)JsonNode.Parse(data)["params"]?["targetId"];
                     if (Guarded.Contains(method) && target != null && !allowed.ContainsKey(target))
+                        refused = "No target with given id found (hidden by coder broker)";
+                    else
                     {
-                        var err = new JsonObject { ["id"] = id, ["error"] = new JsonObject {
-                            ["code"] = -32000, ["message"] = "No target with given id found (hidden by coder broker)" } };
-                        if (sessionId != null) err["sessionId"] = sessionId;
-                        o.Add(new Outgoing(Dest.Client, Bytes(err)));
-                        return o;
+                        if (method == "Target.createTarget") pendingCreates++;
+                        if (method == "Target.createTarget" || method == "Target.getTargets" || method == "Target.attachToBrowserTarget")
+                            pending[Key(sessionId, id)] = method;
                     }
-                    if (method == "Target.createTarget") pendingCreates++;
-                    if (method == "Target.createTarget" || method == "Target.getTargets" || method == "Target.attachToBrowserTarget")
-                        pending[Key(sessionId, id)] = method;
+                }
+                if (refused != null)
+                {
+                    var err = new JsonObject { ["id"] = id, ["error"] = new JsonObject { ["code"] = -32000, ["message"] = refused } };
+                    if (sessionId != null) err["sessionId"] = sessionId;
+                    o.Add(new Outgoing(Dest.Client, Bytes(err)));
+                    return o;
                 }
                 o.Add(new Outgoing(Dest.Edge, data));
                 return o;
@@ -320,14 +406,15 @@ namespace CoderBroker
             }
         }
 
-        void Hide(string sessionId, bool waiting, List<Outgoing> o)
+        void Hide(string sessionId, bool waiting, string parent, List<Outgoing> o)
         {
             hiddenSessions.Add(sessionId);
             if (waiting)
                 o.Add(new Outgoing(Dest.Edge, Bytes(new JsonObject {
                     ["id"] = ++proxyId, ["method"] = "Runtime.runIfWaitingForDebugger", ["sessionId"] = sessionId })));
-            o.Add(new Outgoing(Dest.Edge, Bytes(new JsonObject {
-                ["id"] = ++proxyId, ["method"] = "Target.detachFromTarget", ["params"] = new JsonObject { ["sessionId"] = sessionId } })));
+            var detach = new JsonObject { ["id"] = ++proxyId, ["method"] = "Target.detachFromTarget", ["params"] = new JsonObject { ["sessionId"] = sessionId } };
+            if (parent != null) detach["sessionId"] = parent;
+            o.Add(new Outgoing(Dest.Edge, Bytes(detach)));
         }
 
         void Route(byte[] data, List<Outgoing> o)
@@ -338,8 +425,7 @@ namespace CoderBroker
             if (id >= ProxyIdBase) return;                                           // reply to the proxy's own command
             if (sessionId != null && hiddenSessions.Contains(sessionId)) return;     // anything on a hidden session
 
-            if (!BrowserLevel(sessionId)) { o.Add(new Outgoing(Dest.Client, data)); return; }
-
+            bool child = !BrowserLevel(sessionId);
             string m;
             if (id >= 0 && pending.TryGetValue(Key(sessionId, id), out m))
             {
@@ -379,8 +465,10 @@ namespace CoderBroker
                             var info = p["targetInfo"];
                             if ((string)info["type"] == "browser") browserSessions.Add((string)p["sessionId"]);
                             if (Visible(info)) break;
+                            // A page's own frames and workers. Its session cannot have attached to anyone else's: that is guarded.
+                            if (child && OwnParts.Contains((string)info["type"] ?? "")) break;
                             if (MaybeCreated(info)) { held.Add(data); return; }
-                            Hide((string)p["sessionId"], (bool?)p["waitingForDebugger"] == true, o);
+                            Hide((string)p["sessionId"], (bool?)p["waitingForDebugger"] == true, child ? sessionId : null, o);
                             return;
                         }
                     case "Target.targetCreated":
@@ -412,25 +500,300 @@ namespace CoderBroker
         public BrokerError(int status, string code, string message) : base(message) { Status = status; Code = code; }
     }
 
+    // ===================================================================== transport ==
+
+    /// <summary>
+    /// One request on its own connection. Strict on purpose: anything two parsers could read
+    /// differently (repeated security headers, chunked bodies, folded lines, bare CR or LF, escapes or
+    /// dot segments in the path) is refused before the broker's own checks see it.
+    /// </summary>
+    public sealed class HttpExchange
+    {
+        static readonly HashSet<string> Single = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "Host", "Origin", "Authorization", "X-Coder-Container", "Content-Length" };
+        static readonly System.Text.RegularExpressions.Regex Token = new System.Text.RegularExpressions.Regex("^[!#$%&'*+.^_`|~0-9A-Za-z-]+\\z");
+        static readonly System.Text.RegularExpressions.Regex PlainPath = new System.Text.RegularExpressions.Regex("^/[A-Za-z0-9/_.-]*\\z");
+
+        readonly Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        readonly Stream stream;
+        long unread;            // body bytes not read yet
+        bool answered;
+
+        public string Method { get; private set; }
+        public string RawTarget { get; private set; }
+        /// <summary>The target without its query string.</summary>
+        public string Path { get; private set; }
+
+        internal HttpExchange(Stream stream) { this.stream = stream; }
+
+        static BrokerError Bad(string what) { return new BrokerError(400, "bad-request", what); }
+
+        /// <summary>Request line and headers, without the final blank line. Throws BrokerError on anything irregular.</summary>
+        internal void Parse(string head)
+        {
+            var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            foreach (var l in lines) if (l.IndexOf('\r') >= 0 || l.IndexOf('\n') >= 0 || l.IndexOf('\0') >= 0) throw Bad("malformed line");
+            var first = lines[0].Split(' ');
+            if (first.Length != 3 || !Token.IsMatch(first[0]) || first[2] != "HTTP/1.1") throw Bad("malformed request line");
+            Method = first[0];
+            RawTarget = first[1];
+            int q = RawTarget.IndexOf('?');
+            Path = q < 0 ? RawTarget : RawTarget.Substring(0, q);
+            if (!PlainPath.IsMatch(Path) || Path.Split('/').Any(p => p == "." || p == "..")) throw Bad("malformed path");
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int colon = lines[i].IndexOf(':');
+                if (colon < 1 || !Token.IsMatch(lines[i].Substring(0, colon))) throw Bad("malformed header");
+                string name = lines[i].Substring(0, colon), value = lines[i].Substring(colon + 1).Trim(' ', '\t'), had;
+                if (!headers.TryGetValue(name, out had)) headers[name] = value;
+                else if (Single.Contains(name)) throw Bad("repeated " + name + " header");
+                else headers[name] = had + ", " + value;
+            }
+            if (Header("Transfer-Encoding") != null) throw new BrokerError(501, "transfer-encoding", "Transfer-Encoding is not supported; send Content-Length");
+            string length = Header("Content-Length");
+            if (length != null && (length.Length == 0 || length.Length > 15 || !length.All(c => c >= '0' && c <= '9'))) throw Bad("invalid Content-Length");
+            unread = length == null ? 0 : long.Parse(length);
+        }
+
+        /// <summary>A header's value, or null. Repeats of a header that may repeat are joined with a comma.</summary>
+        public string Header(string name) { string v; return headers.TryGetValue(name, out v) ? v : null; }
+
+        bool Lists(string name, string token)
+        {
+            return (Header(name) ?? "").Split(',').Any(t => t.Trim().Equals(token, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public bool IsWebSocketRequest { get { return Method == "GET" && Lists("Upgrade", "websocket") && Lists("Connection", "Upgrade"); } }
+
+        public string ReadBody(int max)
+        {
+            if (unread > max) throw new BrokerError(413, "too-large", "request body over " + max / 1024 + " KiB");
+            var b = new byte[unread];
+            int have = 0;
+            while (have < b.Length)
+            {
+                int n = stream.Read(b, have, b.Length - have);
+                if (n <= 0) throw Bad("the body is shorter than Content-Length");
+                have += n; unread -= n;
+            }
+            return Encoding.UTF8.GetString(b);
+        }
+
+        /// <summary>Sends the response. Only the first call does anything, and none after a WebSocket upgrade.</summary>
+        public void Json(int status, JsonNode body)
+        {
+            if (answered) return;
+            answered = true;
+            var b = Encoding.UTF8.GetBytes(body.ToJsonString());
+            var head = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + " " + (HttpStatusCode)status +
+                "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + b.Length + "\r\nConnection: close\r\n\r\n");
+            var all = new byte[head.Length + b.Length];
+            head.CopyTo(all, 0); b.CopyTo(all, head.Length);
+            try { stream.Write(all, 0, all.Length); stream.Flush(); } catch (Exception) { }
+        }
+
+        public async Task<WebSocket> AcceptWebSocketAsync(TimeSpan keepAlive)
+        {
+            string key = Header("Sec-WebSocket-Key") ?? "";
+            var raw = new byte[24]; int n;
+            if (!IsWebSocketRequest || Header("Sec-WebSocket-Version") != "13" || !Convert.TryFromBase64String(key, raw, out n) || n != 16)
+                throw new BrokerError(400, "websocket-required", "not a valid WebSocket upgrade");
+            string accept;
+            using (var sha = SHA1.Create())
+                accept = Convert.ToBase64String(sha.ComputeHash(Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+            answered = true;
+            var b = Encoding.ASCII.GetBytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+            await stream.WriteAsync(b, 0, b.Length);
+            return WebSocket.CreateFromStream(stream, true, null, keepAlive);
+        }
+    }
+
+    /// <summary>A network stream that first returns the bytes read past the headers: they belong to the body or the WebSocket.</summary>
+    sealed class PrefixedStream : Stream
+    {
+        readonly Stream inner; readonly byte[] prefix; int at;
+        public PrefixedStream(byte[] prefix, Stream inner) { this.prefix = prefix; this.inner = inner; }
+
+        int Take(Span<byte> to)
+        {
+            int n = Math.Min(to.Length, prefix.Length - at);
+            prefix.AsSpan(at, n).CopyTo(to);
+            at += n;
+            return n;
+        }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            return at < prefix.Length ? Take(buffer.AsSpan(offset, count)) : inner.Read(buffer, offset, count);
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default(CancellationToken))
+        {
+            return at < prefix.Length ? new ValueTask<int>(Take(buffer.Span)) : inner.ReadAsync(buffer, ct);
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+        {
+            return ReadAsync(new Memory<byte>(buffer, offset, count), ct).AsTask();
+        }
+        public override void Write(byte[] buffer, int offset, int count) { inner.Write(buffer, offset, count); }
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) { return inner.WriteAsync(buffer, offset, count, ct); }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default(CancellationToken)) { return inner.WriteAsync(buffer, ct); }
+        public override void Flush() { inner.Flush(); }
+        public override Task FlushAsync(CancellationToken ct) { return inner.FlushAsync(ct); }
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
+        public override bool CanRead { get { return true; } }
+        public override bool CanWrite { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+    }
+
+    /// <summary>
+    /// HTTP/1.1 on 127.0.0.1, one request per connection. Not HttpListener: outside Windows that
+    /// matches the Host header against its prefix and answers host.docker.internal with its own 404.
+    /// </summary>
+    public sealed class LoopbackServer
+    {
+        const int MaxHead = 16 * 1024, MaxSilent = 256, MaxDrain = 64 * 1024;
+        static readonly TimeSpan HeadTimeout = TimeSpan.FromSeconds(10);
+        readonly Func<HttpExchange, Task> handler;
+        TcpListener listener;
+        // Connections whose request has not arrived yet, oldest first. Past the limit the oldest is dropped, not
+        // the newest: a real request arrives at once, so whoever opens silent ones only crowds out their own.
+        readonly LinkedList<TcpClient> silent = new LinkedList<TcpClient>();
+        volatile bool stopped;
+
+        public LoopbackServer(Func<HttpExchange, Task> handler) { this.handler = handler; }
+
+        /// <summary>False when the port is taken.</summary>
+        public bool TryStart(int port)
+        {
+            var l = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
+            try { l.Start(); }
+            catch (SocketException) { try { l.Stop(); } catch (Exception) { } return false; }
+            listener = l;
+            _ = Task.Run(AcceptLoop);
+            return true;
+        }
+
+        public void Stop() { stopped = true; if (listener != null) listener.Stop(); }
+
+        async Task AcceptLoop()
+        {
+            while (!stopped)
+            {
+                TcpClient c;
+                try { c = await listener.AcceptTcpClientAsync(); }
+                catch (Exception) { if (stopped) return; await Task.Delay(50); continue; }   // e.g. out of file handles
+                var node = new LinkedListNode<TcpClient>(c);
+                TcpClient drop = null;
+                lock (silent)
+                {
+                    silent.AddLast(node);
+                    if (silent.Count > MaxSilent) { drop = silent.First.Value; silent.RemoveFirst(); }
+                }
+                if (drop != null) drop.Dispose();
+                _ = Task.Run(async () =>
+                {
+                    try { await Serve(c, node); }
+                    catch (Exception) { }
+                    finally { Arrived(node); c.Dispose(); }
+                });
+            }
+        }
+
+        void Arrived(LinkedListNode<TcpClient> node) { lock (silent) if (node.List != null) silent.Remove(node); }
+
+        async Task Serve(TcpClient c, LinkedListNode<TcpClient> node)
+        {
+            c.NoDelay = true;
+            c.ReceiveTimeout = c.SendTimeout = 10000;      // synchronous body reads and responses
+            var net = c.GetStream();
+            var buf = new byte[MaxHead + 4];
+            int have = 0, end = -1;
+            using (var cts = new CancellationTokenSource(HeadTimeout))
+                while (end < 0 && have < buf.Length)
+                {
+                    int n = await net.ReadAsync(new Memory<byte>(buf, have, buf.Length - have), cts.Token);
+                    if (n == 0) return;
+                    int from = Math.Max(0, have - 3);
+                    have += n;
+                    int i = buf.AsSpan(from, have - from).IndexOf(new byte[] { 13, 10, 13, 10 });
+                    if (i >= 0) end = from + i;
+                }
+            Arrived(node);
+            int rest = end < 0 ? have : end + 4;
+            var x = new HttpExchange(new PrefixedStream(buf.AsSpan(rest, have - rest).ToArray(), net));
+            try
+            {
+                if (end < 0) throw new BrokerError(431, "headers-too-large", "request headers over 16 KiB");
+                x.Parse(Encoding.Latin1.GetString(buf, 0, end));
+            }
+            catch (BrokerError e)
+            {
+                x.Json(e.Status, new JsonObject { ["error"] = e.Code, ["message"] = e.Message });
+                await Drain(c, net);
+                return;
+            }
+            await handler(x);
+            await Drain(c, net);
+        }
+
+        // Closing a socket that still holds unread input resets it, and the client may lose the response.
+        static async Task Drain(TcpClient c, NetworkStream net)
+        {
+            c.Client.Shutdown(SocketShutdown.Send);
+            var b = new byte[4096];
+            int total = 0, n;
+            using (var cts = new CancellationTokenSource(1000))
+                while (total < MaxDrain && (n = await net.ReadAsync(new Memory<byte>(b), cts.Token)) > 0) total += n;
+        }
+    }
+
     public sealed class TargetSummary { public string Id, Type, Url, Title; }
 
     /// <summary>
-    /// One Edge process with a dedicated profile and a random CDP port (read from DevToolsActivePort).
-    /// The broker talks to it over short-lived browser-level WebSockets; containers reach it only
-    /// through the filtering proxy.
+    /// One Edge process with a dedicated profile. Its CDP port is one that browsers refuse to load
+    /// (Chromium's restricted ports), so no page in it can read the unfiltered /json/list. The broker
+    /// talks to it over short-lived browser-level WebSockets; containers reach it only through the
+    /// filtering proxy.
     /// </summary>
     public sealed class BrowserInstance
     {
         public readonly string Key, ProfileDir, BrowserPath;
         public Process Proc; public int EdgePort; public string BrowserWsPath; public string Version;
         readonly object launchLock = new object();
-        static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        static readonly HttpClient Http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
 
         public BrowserInstance(string key, string profileDir, string browserPath) { Key = key; ProfileDir = profileDir; BrowserPath = browserPath; }
 
+        // Measured on Edge 159, and checked by LiveTests: ERR_UNSAFE_PORT for any host name. Published lists differ
+        // (4190 and 6679 do load). Ports a Mac or PC may serve itself (NFS, X11) are left out.
+        public static readonly int[] RestrictedPorts = { 6665, 6666, 6667, 6668, 6669, 6697, 10080, 6566, 4045, 3659, 5060, 5061, 1719, 1720, 1723 };
+        static readonly ConcurrentDictionary<int, byte> Reserved = new ConcurrentDictionary<int, byte>();
+        bool closed;
+
+        static int Reserve()
+        {
+            int from = RandomNumberGenerator.GetInt32(RestrictedPorts.Length);
+            for (int i = 0; i < RestrictedPorts.Length; i++)
+            {
+                int p = RestrictedPorts[(from + i) % RestrictedPorts.Length];
+                byte _;
+                if (!Reserved.TryAdd(p, 0)) continue;
+                var l = new TcpListener(IPAddress.Loopback, p) { ExclusiveAddressUse = true };
+                try { l.Start(); l.Stop(); return p; }
+                catch (SocketException) { Reserved.TryRemove(p, out _); }
+            }
+            throw new BrokerError(503, "no-debugging-port", "no debugging port is free: " + RestrictedPorts.Length + " browser windows can be open at once");
+        }
+
+        void Release() { byte _; Reserved.TryRemove(EdgePort, out _); EdgePort = 0; }
+
         public bool Alive()
         {
-            if (EdgePort <= 0) return false;
+            // Without its process, whatever answers on the port is somebody else's browser.
+            if (EdgePort <= 0 || Proc == null || Proc.HasExited) return false;
             try
             {
                 using (var cts = new CancellationTokenSource(1500))
@@ -444,36 +807,71 @@ namespace CoderBroker
         {
             lock (launchLock)
             {
+                if (closed) throw new BrokerError(503, "shutting-down", "the browser broker is shutting down");
                 if (Alive()) return;
+                // Slow is not gone: a second launch would only hand over to this one, and lose its port.
+                if (EdgePort > 0 && !Proc.HasExited)
+                {
+                    var patience = DateTime.UtcNow.AddSeconds(10);
+                    while (!Proc.HasExited)
+                    {
+                        if (Alive()) return;
+                        if (DateTime.UtcNow > patience) throw new BrokerError(503, "browser-not-answering", "the browser is running but does not answer");
+                        Thread.Sleep(100);
+                    }
+                }
                 Directory.CreateDirectory(ProfileDir);
-                string portFile = Path.Combine(ProfileDir, "DevToolsActivePort");
-                try { File.Delete(portFile); } catch (IOException) { }
-                var psi = new ProcessStartInfo(BrowserPath) { UseShellExecute = false };
-                foreach (var a in new[] { "--user-data-dir=" + ProfileDir, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank" })
-                    psi.ArgumentList.Add(a);
-                Proc = Process.Start(psi);
-                string[] lines = null;
-                var deadline = DateTime.UtcNow.AddSeconds(15);
-                while (DateTime.UtcNow < deadline)
-                {
-                    try { if (File.Exists(portFile)) { lines = File.ReadAllLines(portFile); if (lines.Length >= 2) break; } }
-                    catch (IOException) { }
-                    if (Proc.HasExited) break;
-                    Thread.Sleep(100);
-                }
-                if (lines == null || lines.Length < 2)
-                {
-                    EdgePort = 0;
-                    // A process that exits at once handed the profile to an Edge already running on it without CDP.
-                    throw Proc.HasExited
-                        ? new BrokerError(409, "profile-in-use", "the profile " + ProfileDir + " is open in another browser process without remote debugging")
-                        : new BrokerError(503, "browser-start-failed", "the browser did not open its debugging port within 15 s");
-                }
-                EdgePort = int.Parse(lines[0].Trim());
-                BrowserWsPath = lines[1].Trim();
+                if (EdgePort > 0) Release();
+                // Another broker (another user's, say) can take the port between the probe and the launch.
+                for (int attempt = 1; !Launch(); attempt++)
+                    if (attempt == 4) throw new BrokerError(503, "browser-start-failed", "other programs keep taking the browser's debugging port");
                 try { Version = (string)JsonNode.Parse(Http.GetStringAsync("http://127.0.0.1:" + EdgePort + "/json/version").Result)["Browser"]; }
                 catch (Exception) { Version = null; }
             }
+        }
+
+        /// <summary>Starts the browser on a restricted port. False when something else got that port first.</summary>
+        bool Launch()
+        {
+            int port = Reserve();
+            bool ours = false;
+            try
+            {
+                var psi = new ProcessStartInfo(BrowserPath) { UseShellExecute = false };
+                foreach (var a in new[] { "--user-data-dir=" + ProfileDir, "--remote-debugging-port=" + port, "--no-first-run", "--no-default-browser-check", "about:blank" })
+                    psi.ArgumentList.Add(a);
+                Proc = Process.Start(psi);
+                string ws = null;
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (ws == null && DateTime.UtcNow < deadline && !Proc.HasExited)
+                {
+                    try
+                    {
+                        using (var cts = new CancellationTokenSource(1000))
+                            ws = (string)JsonNode.Parse(Http.GetStringAsync("http://127.0.0.1:" + port + "/json/version", cts.Token).Result)["webSocketDebuggerUrl"];
+                    }
+                    catch (AggregateException) { Thread.Sleep(100); }
+                    catch (JsonException) { break; }
+                }
+                // A process that exits at once handed the profile to an Edge already running on it without CDP.
+                if (Proc.HasExited) throw new BrokerError(409, "profile-in-use", "the profile " + ProfileDir + " is open in another browser process without remote debugging");
+                if (ws != null)
+                {
+                    EdgePort = port;
+                    BrowserWsPath = new Uri(ws).AbsolutePath;
+                    try
+                    {
+                        foreach (var p in (JsonArray)Cdp("SystemInfo.getProcessInfo", null)["processInfo"])
+                            if ((string)p["type"] == "browser" && (int)p["id"] == Proc.Id) ours = true;
+                    }
+                    catch (Exception e) when (e is AggregateException || e is BrokerError || e is InvalidCastException || e is NullReferenceException) { }
+                }
+                if (ours) return true;
+                try { Proc.Kill(true); Proc.WaitForExit(5000); } catch (Exception) { }
+                if (ws == null) throw new BrokerError(503, "browser-start-failed", "the browser did not open its debugging port within 15 s");
+                return false;
+            }
+            finally { if (!ours) { byte _; Reserved.TryRemove(port, out _); EdgePort = 0; } }
         }
 
         /// <summary>One browser-level CDP command over its own short-lived connection.</summary>
@@ -483,6 +881,7 @@ namespace CoderBroker
             using (var cts = new CancellationTokenSource(timeoutMs))
             {
                 ws.Options.KeepAliveInterval = TimeSpan.Zero;
+                ws.Options.Proxy = null;
                 ws.ConnectAsync(new Uri("ws://127.0.0.1:" + EdgePort + BrowserWsPath), cts.Token).Wait();
                 var msg = new JsonObject { ["id"] = 1, ["method"] = method, ["params"] = parameters ?? new JsonObject() };
                 var b = Encoding.UTF8.GetBytes(msg.ToJsonString());
@@ -519,11 +918,16 @@ namespace CoderBroker
             return list;
         }
 
+        /// <summary>For good: a request that is still being answered cannot start it again.</summary>
         public void Close()
         {
-            if (Alive()) { try { Cdp("Browser.close", null, 3000); } catch (Exception) { } }
-            try { if (Proc != null && !Proc.WaitForExit(5000)) Proc.Kill(true); } catch (Exception) { }
-            EdgePort = 0;
+            lock (launchLock)
+            {
+                closed = true;
+                if (Alive()) { try { Cdp("Browser.close", null, 3000); } catch (Exception) { } }
+                try { if (Proc != null && !Proc.WaitForExit(5000)) Proc.Kill(true); } catch (Exception) { }
+                Release();
+            }
         }
     }
 
@@ -532,7 +936,7 @@ namespace CoderBroker
     /// <summary>Per container: its allow-list (shared with every filter on its connections), sessions and harness tabs.</summary>
     public sealed class ContainerState
     {
-        public string Name, Hash; public int HarnessPort;
+        public string Name, Hash; public int HarnessPort, Sockets;
         public readonly ConcurrentDictionary<string, byte> Allowed = new ConcurrentDictionary<string, byte>();
         public readonly ConcurrentDictionary<string, BrokerSession> Sessions = new ConcurrentDictionary<string, BrokerSession>();
         public readonly ConcurrentDictionary<string, byte> HarnessTargets = new ConcurrentDictionary<string, byte>();
@@ -551,7 +955,7 @@ namespace CoderBroker
 
     public sealed class BrokerServer
     {
-        const int MaxBody = 16 * 1024;
+        const int MaxBody = 16 * 1024, MaxSockets = 64;
         readonly BrokerOptions o;
         readonly ContainerResolver resolver;
         readonly RateLimiter limiter = new RateLimiter(30, TimeSpan.FromSeconds(10));
@@ -559,8 +963,8 @@ namespace CoderBroker
         readonly ConcurrentDictionary<string, ContainerState> containers = new ConcurrentDictionary<string, ContainerState>();
         readonly ManualResetEventSlim stopping = new ManualResetEventSlim(false);
         readonly object logLock = new object();
-        static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        HttpListener listener;
+        static readonly HttpClient Http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(10) };
+        LoopbackServer listener;
         public int BoundPort { get; private set; }
 
         public BrokerServer(BrokerOptions options)
@@ -574,12 +978,14 @@ namespace CoderBroker
         /// <summary>Binds the first free port from options.Port; returns it.</summary>
         public int Start()
         {
+            // Requests wait for a browser to start on pool threads; /health must still be answered meanwhile.
+            int workers, io;
+            ThreadPool.GetMinThreads(out workers, out io);
+            ThreadPool.SetMinThreads(Math.Max(workers, 64), io);
             for (int i = 0; i < o.PortTries; i++)
             {
-                var l = new HttpListener();
-                l.Prefixes.Add("http://127.0.0.1:" + (o.Port + i) + "/");
-                try { l.Start(); listener = l; BoundPort = o.Port + i; break; }
-                catch (HttpListenerException) { try { l.Close(); } catch (Exception) { } }
+                var l = new LoopbackServer(Handle);
+                if (l.TryStart(o.Port + i)) { listener = l; BoundPort = o.Port + i; break; }
             }
             if (listener == null) throw new BrokerError(500, "no-port", "no free port in " + o.Port + "-" + (o.Port + o.PortTries - 1));
             Log("listening 127.0.0.1:" + BoundPort + " mode=" + o.Mode + (o.PolicyBlocked != null ? " policy-blocked" : ""));
@@ -589,26 +995,18 @@ namespace CoderBroker
         /// <summary>Serves until POST /v1/admin/shutdown, then closes the browsers it started.</summary>
         public void Run()
         {
-            var accept = Task.Run(AcceptLoop);
             var cleanup = new Timer(_ => { try { CleanupOnce(); } catch (Exception e) { Log("cleanup error " + e.GetType().Name + ": " + e.Message); } },
                                     null, o.CleanupSeconds * 1000, o.CleanupSeconds * 1000);
             stopping.Wait();
             cleanup.Dispose();
             Log("shutting down");
-            foreach (var inst in instances.Values) inst.Close();
-            try { listener.Stop(); listener.Close(); } catch (Exception) { }
+            // No new requests, then every browser at once: launchd gives a stopping job limited time.
+            try { listener.Stop(); } catch (Exception) { }
+            Task.WaitAll(instances.Values.Select(inst => Task.Run(() => inst.Close())).ToArray());
         }
 
-        async Task AcceptLoop()
-        {
-            while (!stopping.IsSet)
-            {
-                HttpListenerContext ctx;
-                try { ctx = await listener.GetContextAsync(); }
-                catch (Exception) { if (stopping.IsSet) return; continue; }
-                _ = Task.Run(() => Handle(ctx));
-            }
-        }
+        /// <summary>Makes Run return, as POST /v1/admin/shutdown does.</summary>
+        public void Stop() { stopping.Set(); }
 
         // -------------------------------------------------------------------- helpers --
 
@@ -639,36 +1037,7 @@ namespace CoderBroker
             return string.Join("/", parts);
         }
 
-        static void Json(HttpListenerContext ctx, int status, JsonNode body)
-        {
-            var b = Encoding.UTF8.GetBytes(body.ToJsonString());
-            try
-            {
-                ctx.Response.StatusCode = status;
-                ctx.Response.ContentType = "application/json; charset=utf-8";
-                ctx.Response.ContentLength64 = b.Length;
-                ctx.Response.OutputStream.Write(b, 0, b.Length);
-                ctx.Response.Close();
-            }
-            catch (Exception) { }
-        }
-
         static JsonObject Err(string code, string message) { return new JsonObject { ["error"] = code, ["message"] = message }; }
-
-        static string ReadBody(HttpListenerRequest req)
-        {
-            if (req.ContentLength64 > MaxBody) throw new BrokerError(413, "too-large", "request body over 16 KiB");
-            if (!req.HasEntityBody) return "";
-            var ms = new MemoryStream();
-            var buf = new byte[4096];
-            int n;
-            while ((n = req.InputStream.Read(buf, 0, buf.Length)) > 0)
-            {
-                ms.Write(buf, 0, n);
-                if (ms.Length > MaxBody) throw new BrokerError(413, "too-large", "request body over 16 KiB");
-            }
-            return Encoding.UTF8.GetString(ms.ToArray());
-        }
 
         static JsonObject ParseObject(string body)
         {
@@ -682,6 +1051,8 @@ namespace CoderBroker
             if (o.BrowserPath == null) throw new BrokerError(503, "no-browser", "neither Edge nor Chrome was found on the host");
             string key = o.Mode == "shared" ? "shared" : c.Hash;
             var inst = instances.GetOrAdd(key, k => new BrowserInstance(k, Path.Combine(o.StateDirectory, "profiles", k), o.BrowserPath));
+            // After the add: Run closes every instance that was added before stopping was set.
+            if (stopping.IsSet) throw new BrokerError(503, "shutting-down", "the browser broker is shutting down");
             inst.Ensure();
             return inst;
         }
@@ -748,20 +1119,19 @@ namespace CoderBroker
 
         // ---------------------------------------------------------------------- routing --
 
-        async Task Handle(HttpListenerContext ctx)
+        async Task Handle(HttpExchange ctx)
         {
-            var req = ctx.Request;
-            string path = req.Url.AbsolutePath, method = req.HttpMethod;
-            string host = req.Headers["Host"];
+            string path = ctx.Path, method = ctx.Method;
+            string host = ctx.Header("Host");
             int status = 500; string who = "-";
             try
             {
-                var g = Gate.Check(method, req.RawUrl, host, req.Headers["Origin"], req.Headers["Authorization"], req.Headers["X-Coder-Container"], BoundPort, o.Master);
+                var g = Gate.Check(method, ctx.RawTarget, host, ctx.Header("Origin"), ctx.Header("Authorization"), ctx.Header("X-Coder-Container"), BoundPort, o.Master);
                 who = g.Container ?? g.Role ?? "-";
-                if (g.Status != 200) { status = g.Status; Json(ctx, status, Err("refused", g.Reason)); return; }
+                if (g.Status != 200) { status = g.Status; ctx.Json(status, Err("refused", g.Reason)); return; }
                 if (g.Role != "public" && !limiter.Allow(g.Role == "admin" ? "admin" : g.Container, DateTime.UtcNow))
                 {
-                    status = 429; Json(ctx, status, Err("rate-limited", "more than 30 requests in 10 s")); return;
+                    status = 429; ctx.Json(status, Err("rate-limited", "more than 30 requests in 10 s")); return;
                 }
                 if (g.Role == "public") status = Health(ctx);
                 else if (g.Role == "admin") status = Admin(ctx, method, path);
@@ -772,17 +1142,17 @@ namespace CoderBroker
             {
                 var be = e as BrokerError ?? (e is AggregateException ae ? ae.Flatten().InnerExceptions.OfType<BrokerError>().FirstOrDefault() : null);
                 status = be != null ? be.Status : 500;
-                Json(ctx, status, Err(be != null ? be.Code : "internal", be != null ? be.Message : e.GetType().Name + ": " + e.Message));
+                ctx.Json(status, Err(be != null ? be.Code : "internal", be != null ? be.Message : e.GetType().Name + ": " + e.Message));
             }
             finally { Log(method + " " + Template(path) + " " + who + " " + status); }
         }
 
-        int Health(HttpListenerContext ctx)
+        int Health(HttpExchange ctx)
         {
             var h = new JsonObject { ["ok"] = true, ["version"] = 1 };
             if (o.PolicyBlocked != null) { h["ok"] = false; h["reason"] = "policy"; h["detail"] = o.PolicyBlocked; }
             else if (o.BrowserPath == null) { h["ok"] = false; h["reason"] = "no-browser"; }
-            Json(ctx, 200, h);
+            ctx.Json(200, h);
             return 200;
         }
 
@@ -791,12 +1161,19 @@ namespace CoderBroker
             if (o.PolicyBlocked != null) throw new BrokerError(503, "policy", o.PolicyBlocked);
         }
 
-        int Sessions(HttpListenerContext ctx, string name, string method, string path, string host)
+        // The container can read whatever its tab shows.
+        static void RequireWebUrl(string url)
+        {
+            if (!CommandPolicy.AllowedUrl(url)) throw new BrokerError(400, "bad-url", "only http, https, data and about:blank URLs can be opened");
+        }
+
+        int Sessions(HttpExchange ctx, string name, string method, string path, string host)
         {
             if (path == "/v1/sessions" && method == "POST")
             {
                 RequireUsable();
-                var body = ParseObject(ReadBody(ctx.Request));
+                var body = ParseObject(ctx.ReadBody(MaxBody));
+                RequireWebUrl((string)body["url"]);
                 var c = Container(name, false);
                 var inst = InstanceFor(c);
                 BrokerSession s = null;
@@ -815,7 +1192,7 @@ namespace CoderBroker
                 r["browser"] = inst.Version;
                 r["mode"] = o.Mode;
                 if (o.SiteBlocklist.Length > 0) r["policyWarning"] = "Edge blocks DevTools on: " + string.Join(", ", o.SiteBlocklist);
-                Json(ctx, 200, r);
+                ctx.Json(200, r);
                 return 200;
             }
             if (path == "/v1/sessions" && method == "GET")
@@ -826,7 +1203,7 @@ namespace CoderBroker
                 if (alive) Prune(c, inst);
                 var arr = new JsonArray();
                 foreach (var s in c.Sessions.Values.OrderBy(x => x.CreatedAt)) arr.Add(SessionJson(s));
-                Json(ctx, 200, new JsonObject {
+                ctx.Json(200, new JsonObject {
                     ["sessions"] = arr,
                     ["browser"] = new JsonObject { ["alive"] = alive, ["version"] = alive ? inst.Version : null, ["mode"] = o.Mode } });
                 return 200;
@@ -842,13 +1219,13 @@ namespace CoderBroker
                     try { inst.CloseTarget(s.TargetId); } catch (BrokerError) { }
                 c.Sessions.TryRemove(id, out s);
                 byte _; c.Allowed.TryRemove(s.TargetId, out _);
-                Json(ctx, 200, new JsonObject { ["closed"] = true });
+                ctx.Json(200, new JsonObject { ["closed"] = true });
                 return 200;
             }
             throw new BrokerError(405, "method", method + " " + path + " is not supported");
         }
 
-        int Admin(HttpListenerContext ctx, string method, string path)
+        int Admin(HttpExchange ctx, string method, string path)
         {
             if (path == "/v1/admin/status" && method == "GET")
             {
@@ -862,15 +1239,16 @@ namespace CoderBroker
                     var hs = new JsonArray(); foreach (var h in c.HarnessTargets.Keys) hs.Add(h);
                     cs.Add(new JsonObject { ["name"] = c.Name, ["hash"] = c.Hash, ["sessions"] = ss, ["harnessTargets"] = hs });
                 }
-                Json(ctx, 200, new JsonObject { ["mode"] = o.Mode, ["policy"] = o.PolicyBlocked, ["instances"] = inst, ["containers"] = cs });
+                ctx.Json(200, new JsonObject { ["mode"] = o.Mode, ["policy"] = o.PolicyBlocked, ["instances"] = inst, ["containers"] = cs });
                 return 200;
             }
             if (path == "/v1/admin/open" && method == "POST")
             {
                 RequireUsable();
-                var body = ParseObject(ReadBody(ctx.Request));
+                var body = ParseObject(ctx.ReadBody(MaxBody));
                 string name = (string)body["container"];
                 if (!Gate.ValidContainerName(name)) throw new BrokerError(400, "bad-container", "container is required");
+                RequireWebUrl((string)body["url"]);
                 var c = Container(name, true);
                 var inst = InstanceFor(c);
                 bool harness = (bool?)body["harness"] == true;
@@ -891,19 +1269,19 @@ namespace CoderBroker
                 if (harness) c.HarnessTargets.TryAdd(id, 0);
                 else r["sessionId"] = Register(c, id, "host").SessionId;
                 try { inst.Activate(id); } catch (BrokerError) { }
-                Json(ctx, 200, r);
+                ctx.Json(200, r);
                 return 200;
             }
             if (path.StartsWith("/v1/admin/containers/", StringComparison.Ordinal) && method == "DELETE")
             {
                 ContainerState c;
                 if (containers.TryGetValue(path.Substring("/v1/admin/containers/".Length), out c)) Forget(c);
-                Json(ctx, 200, new JsonObject { ["forgotten"] = c != null });
+                ctx.Json(200, new JsonObject { ["forgotten"] = c != null });
                 return 200;
             }
             if (path == "/v1/admin/shutdown" && method == "POST")
             {
-                Json(ctx, 200, new JsonObject { ["ok"] = true });
+                ctx.Json(200, new JsonObject { ["ok"] = true });
                 stopping.Set();
                 return 200;
             }
@@ -912,7 +1290,7 @@ namespace CoderBroker
 
         // ------------------------------------------------------------------------- cdp --
 
-        async Task<int> Cdp(HttpListenerContext ctx, string name, string path, string host)
+        async Task<int> Cdp(HttpExchange ctx, string name, string path, string host)
         {
             RequireUsable();
             var c = Container(name, false);
@@ -923,7 +1301,7 @@ namespace CoderBroker
             if (rest == "/json/version" || rest == "/json/version/")
             {
                 string body = await Http.GetStringAsync("http://127.0.0.1:" + inst.EdgePort + "/json/version");
-                Json(ctx, 200, JsonNode.Parse(Rewrite(body, inst.EdgePort, publicPrefix)));
+                ctx.Json(200, JsonNode.Parse(Rewrite(body, inst.EdgePort, publicPrefix)));
                 return 200;
             }
             if (rest == "/json" || rest == "/json/" || rest == "/json/list" || rest == "/json/list/")
@@ -932,7 +1310,7 @@ namespace CoderBroker
                 var keep = new JsonArray();
                 foreach (var t in all.ToList())
                     if (c.Allowed.ContainsKey((string)t["id"] ?? "")) keep.Add(JsonNode.Parse(Rewrite(t.ToJsonString(), inst.EdgePort, publicPrefix)));
-                Json(ctx, 200, keep);
+                ctx.Json(200, keep);
                 return 200;
             }
             if (rest.StartsWith("/json", StringComparison.Ordinal))
@@ -943,8 +1321,14 @@ namespace CoderBroker
                 bool browserLevel = rest.StartsWith("/devtools/browser/", StringComparison.Ordinal);
                 if (!browserLevel && !c.Allowed.ContainsKey(rest.Substring("/devtools/page/".Length)))
                     throw new BrokerError(403, "hidden-target", "that page is not one of this container's tabs");
-                if (!ctx.Request.IsWebSocketRequest) throw new BrokerError(400, "websocket-required", "CDP endpoints need a WebSocket upgrade");
-                await Pump(ctx, c, "ws://127.0.0.1:" + inst.EdgePort + rest, browserLevel);
+                if (!ctx.IsWebSocketRequest) throw new BrokerError(400, "websocket-required", "CDP endpoints need a WebSocket upgrade");
+                if (Interlocked.Increment(ref c.Sockets) > MaxSockets)
+                {
+                    Interlocked.Decrement(ref c.Sockets);
+                    throw new BrokerError(429, "too-many-connections", "more than " + MaxSockets + " open CDP connections");
+                }
+                try { await Pump(ctx, c, "ws://127.0.0.1:" + inst.EdgePort + rest, browserLevel); }
+                finally { Interlocked.Decrement(ref c.Sockets); }
                 return 101;
             }
             throw new BrokerError(404, "not-found", path);
@@ -956,30 +1340,32 @@ namespace CoderBroker
                        .Replace("127.0.0.1:" + edgePort + "/devtools", publicPrefix + "/devtools");
         }
 
-        async Task Pump(HttpListenerContext ctx, ContainerState c, string upstream, bool filtered)
+        async Task Pump(HttpExchange ctx, ContainerState c, string upstream, bool browserLevel)
         {
             var edge = new ClientWebSocket();
             edge.Options.KeepAliveInterval = TimeSpan.Zero;
+            edge.Options.Proxy = null;
             try { await edge.ConnectAsync(new Uri(upstream), CancellationToken.None); }
             catch (Exception e) { throw new BrokerError(502, "upstream", "browser refused the CDP connection: " + e.Message); }
-            var wsCtx = await ctx.AcceptWebSocketAsync(null, 1 << 16, TimeSpan.FromSeconds(30));
-            var client = wsCtx.WebSocket;
+            WebSocket client;
+            try { client = await ctx.AcceptWebSocketAsync(TimeSpan.FromSeconds(30)); }
+            catch (Exception) { edge.Abort(); throw; }
             var clientGate = new SemaphoreSlim(1, 1); var edgeGate = new SemaphoreSlim(1, 1);
-            var filter = filtered ? new TargetFilter(c.Allowed, id => Register(c, id, "agent")) : null;
+            var filter = new TargetFilter(c.Allowed, id => Register(c, id, "agent"), !browserLevel);
 
             Func<List<Outgoing>, Task> send = async outs =>
             {
                 foreach (var m in outs)
                 {
-                    var ws = m.To == Dest.Client ? (WebSocket)client : edge;
+                    var ws = m.To == Dest.Client ? client : (WebSocket)edge;
                     var g = m.To == Dest.Client ? clientGate : edgeGate;
                     await g.WaitAsync();
                     try { await ws.SendAsync(new ArraySegment<byte>(m.Data), WebSocketMessageType.Text, true, CancellationToken.None); }
                     finally { g.Release(); }
                 }
             };
-            var up = ReadMessages(client, data => send(filter != null ? filter.FromClient(data) : new List<Outgoing> { new Outgoing(Dest.Edge, data) }));
-            var down = ReadMessages(edge, data => send(filter != null ? filter.FromEdge(data) : new List<Outgoing> { new Outgoing(Dest.Client, data) }));
+            var up = ReadMessages(client, data => send(filter.FromClient(data)));
+            var down = ReadMessages(edge, data => send(filter.FromEdge(data)));
             await Task.WhenAny(up, down);
             try { edge.Abort(); } catch (Exception) { }
             try { client.Abort(); } catch (Exception) { }

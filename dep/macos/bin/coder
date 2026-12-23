@@ -683,6 +683,261 @@ show_vision_url() { # port
     note darkgray '  A container keeps the ports it was created with. To recreate it: coder clean; coder start'
 }
 
+# ---------------------------------------------------------- browser broker --
+# posh-codeWrapper.psm1: the browser broker section. Agents in a container
+# drive a real, visible Edge on this Mac through one broker per user. The
+# broker is a program of its own (dep/macos/browser-broker, installed as
+# libexec/coder-browser-broker) that launchd runs, so it outlives the terminal.
+#
+# Everything that needs the master token is a verb of that program: in bash the
+# token would have to go through some command's arguments, which `ps` shows.
+BROKER_LABEL='com.speckit-coder.browser-broker'
+BROKER_DIR="$STATE_DIR/browser"
+BROKER_AGENT="$HOME/Library/LaunchAgents/$BROKER_LABEL.plist"
+BROKER_PORT=19220
+# What puts a token into a container: the psm1's Sync-CoderBrokerToken, word for word.
+BROKER_SYNC_COMMAND='umask 077; mkdir -p /run/coder && cat > /run/coder/broker.json.tmp && mv /run/coder/broker.json.tmp /run/coder/broker.json && { command -v coder-harness-web >/dev/null 2>&1 && coder-harness-web browser-sync >/dev/null 2>&1; true; }'
+
+broker_bin() {
+    local b="${CODER_BROKER_BIN:-${SELF_DIR%/*}/libexec/coder-browser-broker}"
+    [ -x "$b" ] && printf '%s\n' "$b"
+}
+
+# One of the two settings, lowercased, .env before session as everywhere else.
+broker_setting() { # name default allowed...
+    local name="$1" v a
+    v="$(kv_get "$name" "${DOTENV_LINES:-}")" || v=''
+    if [ -z "$v" ]; then v="${!name-}"; fi
+    v="$(printf '%s' "${v:-$2}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    shift 2
+    for a in "$@"; do if [ "$v" = "$a" ]; then printf '%s\n' "$v"; return 0; fi; done
+    printf '%s\n' "$v"
+    return 1
+}
+
+# posh-codeWrapper.psm1: Get-CoderBrowserMode and Get-CoderBrowserProfile. They set
+# BROWSER_MODE and BROWSER_PROFILE, or return 1 with the reason in BROKER_ERROR.
+browser_mode() {
+    BROWSER_MODE="$(broker_setting CODER_BROWSER auto auto host local)" ||
+        { BROKER_ERROR="CODER_BROWSER must be auto, host or local (got '$BROWSER_MODE')"; return 1; }
+}
+browser_profile() {
+    BROWSER_PROFILE="$(broker_setting CODER_BROWSER_PROFILE project project shared)" ||
+        { BROKER_ERROR="CODER_BROWSER_PROFILE must be project or shared (got '$BROWSER_PROFILE')"; return 1; }
+}
+
+xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# The launchd job. launchd starts it with none of this shell's environment, so docker is named by
+# its full path and docker's own settings are carried over; nothing else is, least of all a key.
+broker_plist() { # file; BROWSER_PROFILE is set
+    local bin docker v env='' tmp="$1.tmp.$$"
+    bin="$(broker_bin)" || return 1
+    docker="$(type -P docker)" || docker='docker'
+    for v in DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_TLS_VERIFY DOCKER_CERT_PATH; do
+        if [ -n "${!v-}" ]; then env="$env<key>$v</key><string>$(xml_escape "${!v}")</string>"; fi
+    done
+    (
+        umask 077
+        {
+            printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+                '<plist version="1.0"><dict>' \
+                "<key>Label</key><string>$BROKER_LABEL</string>" '<key>ProgramArguments</key><array>'
+            for v in "$bin" run --state-dir "$BROKER_DIR" --port "$BROKER_PORT" --mode "$BROWSER_PROFILE" --docker "$docker"; do
+                printf '<string>%s</string>\n' "$(xml_escape "$v")"
+            done
+            printf '%s\n' '</array>'
+            if [ -n "$env" ]; then printf '<key>EnvironmentVariables</key><dict>%s</dict>\n' "$env"; fi
+            printf '%s\n' '<key>RunAtLoad</key><true/>' '<key>KeepAlive</key><false/>' \
+                '<key>ExitTimeOut</key><integer>30</integer>' \
+                '<key>ProcessType</key><string>Interactive</string>' \
+                '<key>LimitLoadToSessionType</key><string>Aqua</string>' '</dict></plist>'
+        } > "$tmp"
+    ) && mv -f "$tmp" "$1"
+}
+
+# 0 when a broker answers; BROKER_PROBLEM then says why it cannot open a browser, if it cannot.
+# 2 when one runs but does not answer: it is starting, stopping or busy.
+broker_health() { # program
+    local rc=0
+    BROKER_PROBLEM="$("$1" health --state-dir "$BROKER_DIR" 2>&1 >/dev/null)" || rc=$?
+    case "$rc" in 0) BROKER_PROBLEM='' ;; 5) ;; 4) return 2 ;; *) return 1 ;; esac
+}
+
+# posh-codeWrapper.psm1: Start-CoderBrowserBroker. Returns 0 with a broker that answers, and
+# BROKER_STARTED=1 when this call started it, which is when every container needs its token again.
+# Otherwise 1, with the reason in BROKER_ERROR. Two terminals can get here at once: a lock folder
+# lets one start it while the other waits.
+broker_start() {
+    local bin lock="$BROKER_DIR/start.lock" i rc=0
+    BROKER_STARTED=0 BROKER_ERROR='' BROKER_PROBLEM=''
+    bin="$(broker_bin)" || { BROKER_ERROR='its program is not installed; run install-macos.sh again'; return 1; }
+    if broker_health "$bin"; then return 0; fi
+    browser_profile || return 1
+    ensure_state_dir
+    (umask 077; mkdir -p "$BROKER_DIR") || { BROKER_ERROR="could not create $BROKER_DIR"; return 1; }
+    for ((i = 0; ; i++)); do
+        if mkdir "$lock" 2>/dev/null; then break; fi
+        # Left by a terminal that was closed in the middle of a start, which takes 20 s at most.
+        if [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null || true; continue; fi
+        if [ "$i" -ge 125 ]; then BROKER_ERROR="another start is still running ($lock)"; return 1; fi
+        sleep 0.2
+    done
+    # Launching boots the old job out, and its Edge windows with it. So never while one is alive.
+    for ((i = 0; i < 50; i++)); do
+        rc=0; broker_health "$bin" || rc=$?
+        if [ "$rc" != 2 ]; then break; fi
+        sleep 0.2
+    done
+    case "$rc" in
+        0) ;;
+        2) BROKER_ERROR='it is running but does not answer; coder broker stop ends it'; rc=1 ;;
+        *) rc=0; broker_launch "$bin" || rc=1 ;;
+    esac
+    rmdir "$lock" 2>/dev/null || true
+    return "$rc"
+}
+
+broker_launch() { # program; the start lock is held
+    local plist="$BROKER_DIR/broker.plist" i
+    broker_plist "$plist" || { BROKER_ERROR="could not write $plist"; return 1; }
+    if [ -f "$BROKER_AGENT" ]; then broker_plist "$BROKER_AGENT" || true; fi
+    # A job whose program has ended stays loaded, perhaps with an older install's path.
+    launchctl bootout "gui/$UID/$BROKER_LABEL" >/dev/null 2>&1 || true
+    # bootout returns before launchd has let go of the label.
+    for ((i = 0; ; i++)); do
+        if launchctl bootstrap "gui/$UID" "$plist" >/dev/null 2>&1; then break; fi
+        if [ "$i" -ge 9 ]; then BROKER_ERROR='launchd did not start it (it needs a desktop session)'; return 1; fi
+        sleep 0.5
+    done
+    for ((i = 0; i < 75; i++)); do
+        if broker_health "$1"; then BROKER_STARTED=1; return 0; fi
+        sleep 0.2
+    done
+    BROKER_ERROR="it does not answer; see $BROKER_DIR/broker.log"
+    return 1
+}
+
+# posh-codeWrapper.psm1: Sync-CoderBrokerToken. Through stdin, never argv.
+broker_sync() { # container
+    local bin json
+    bin="$(broker_bin)" && json="$("$bin" container-json "$1" --state-dir "$BROKER_DIR" 2>/dev/null)" &&
+        printf '%s\n' "$json" | docker exec -i -u coder "$1" sh -c "$BROKER_SYNC_COMMAND" >/dev/null 2>&1 ||
+        { BROKER_ERROR="could not write /run/coder/broker.json in $1"; return 1; }
+}
+
+# posh-codeWrapper.psm1: Sync-CoderBrokerTokenAll. Every running container, and the one named.
+broker_sync_all() { # [container]
+    local n names rc=0
+    names="$(docker ps --filter 'label=coder.managed=1' --filter 'status=running' --format '{{.Names}}' 2>/dev/null)" || names=''
+    while IFS= read -r n <&3; do
+        [ -n "$n" ] || continue
+        broker_sync "$n" || { if [ "$n" = "${1:-}" ]; then rc=1; else note darkgray "  browser broker: $BROKER_ERROR"; fi; }
+    done 3<<< "$(printf '%s\n%s\n' "$names" "${1:-}" | LC_ALL=C sort -u)"
+    BROKER_ERROR=''
+    if [ "$rc" = 1 ]; then BROKER_ERROR="could not write /run/coder/broker.json in $1"; fi
+    return "$rc"
+}
+
+# posh-codeWrapper.psm1: Connect-CoderBrowserBroker, the `coder start` hook. Never fatal: the
+# container works without the broker, with its own headless Chromium. In auto mode a Mac without the
+# program is not a fault, so nothing is said.
+broker_connect() { # container
+    BROKER_ERROR=''
+    if browser_mode; then
+        if [ "$BROWSER_MODE" = local ]; then return 0; fi
+        if [ "$BROWSER_MODE" = auto ] && ! broker_bin >/dev/null; then return 0; fi
+        if broker_start; then
+            if [ "$BROKER_STARTED" = 1 ]; then
+                note darkgray 'browser broker started'
+                broker_sync_all "$1" || true
+            else
+                broker_sync "$1" || true
+            fi
+        fi
+    fi
+    if [ -n "$BROKER_ERROR" ]; then
+        note darkgray "browser broker unavailable: $BROKER_ERROR; agents will use local headless Chromium"
+    elif [ -n "${BROKER_PROBLEM:-}" ]; then
+        note darkgray "browser broker cannot open Edge: $BROKER_PROBLEM; agents will use local headless Chromium"
+    fi
+    return 0
+}
+
+# posh-codeWrapper.psm1: Remove-CoderBrokerContainer. The broker closes the containers' tabs.
+broker_forget() { # container...
+    local bin
+    if [ $# -gt 0 ] && bin="$(broker_bin)"; then "$bin" forget "$@" --state-dir "$BROKER_DIR" >/dev/null 2>&1 || true; fi
+    return 0
+}
+
+broker_stop() { # program; 3 when none was running
+    local rc=0 err
+    err="$("$1" stop --state-dir "$BROKER_DIR" 2>&1)" || rc=$?
+    launchctl bootout "gui/$UID/$BROKER_LABEL" >/dev/null 2>&1 || true
+    case "$rc" in 0|3) return "$rc" ;; *) die "coder broker: $err" ;; esac
+}
+
+# posh-codeWrapper.psm1: Invoke-CoderBroker.
+broker_command() { # [verb] [on|off]
+    local usage='usage: coder broker status|stop|start|rotate|autostart on|off' bin rc=0 verb how
+    verb="$(printf '%s' "${1:-status}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    how="$(printf '%s' "${2:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    case "$verb $how" in
+        'status '|'start '|'stop '|'rotate '|'autostart on'|'autostart off') ;;
+        *) die "$usage" ;;
+    esac
+    if [ "$verb $how" = 'autostart off' ]; then
+        rm -f "$BROKER_AGENT"
+        note green 'the browser broker no longer starts when you log in'
+        return 0
+    fi
+    bin="$(broker_bin)" || die 'the browser broker is not installed; run install-macos.sh again'
+    case "$verb" in
+        status)
+            "$bin" status --state-dir "$BROKER_DIR" 2>/dev/null || rc=$?
+            case "$rc" in 0) ;; 3) note darkgray 'browser broker is not running' ;; *) die 'the browser broker did not answer' ;; esac ;;
+        start)
+            broker_start || die "browser broker unavailable: $BROKER_ERROR"
+            if [ "$BROKER_STARTED" = 1 ]; then broker_sync_all || true; note green 'browser broker started'
+            else note green 'browser broker already running'; fi
+            if [ -n "$BROKER_PROBLEM" ]; then warn "the browser broker cannot open Edge: $BROKER_PROBLEM"; fi ;;
+        stop)
+            if broker_stop "$bin"; then note green 'browser broker stopped'; else note darkgray 'browser broker is not running'; fi ;;
+        rotate)
+            # The old token stays valid until the broker restarts, so: stop, rotate, start, sync.
+            broker_stop "$bin" || true
+            "$bin" rotate --state-dir "$BROKER_DIR" >&2 || die 'could not rotate the broker token'
+            broker_start || die "browser broker unavailable: $BROKER_ERROR"
+            broker_sync_all || true
+            note green 'new broker token; running containers have it, stopped ones get it at their next coder start' ;;
+        autostart)
+            browser_profile || die "$BROKER_ERROR"
+            mkdir -p "$(dirname "$BROKER_AGENT")"
+            broker_plist "$BROKER_AGENT" || die "could not write $BROKER_AGENT"
+            note green 'the browser broker now starts when you log in' ;;
+    esac
+}
+
+# `coder browser [url]`: the Harness, or a URL, in this project's Edge window.
+browser_command() { # [url]
+    local bin url="${1:-}" what="${1:-the Harness}" err
+    local args=(open "$KEY_NAME" --state-dir "$BROKER_DIR")
+    broker_start || die "browser broker unavailable: $BROKER_ERROR"
+    if [ -n "$BROKER_PROBLEM" ]; then die "the browser broker cannot open Edge: $BROKER_PROBLEM"; fi
+    if [ "$BROKER_STARTED" = 1 ]; then broker_sync_all "$KEY_NAME" || die "$BROKER_ERROR"
+    else broker_sync "$KEY_NAME" || die "$BROKER_ERROR"; fi
+    if [ -z "$url" ]; then
+        # The URL cdh web printed carries its access token; without it the broker opens the login page.
+        url="$(harness_web_url "$KEY_NAME" 6)" || url=''
+        args+=(--harness)
+    fi
+    bin="$(broker_bin)"
+    err="$(printf '%s' "$url" | "$bin" "${args[@]}" --url-stdin 2>&1)" || die "the browser broker could not open the tab: $err"
+    note green "opened $what in the Edge window for $KEY_NAME"
+}
+
 # --------------------------------------------------------------------- ssh --
 # posh-codeWrapper.psm1: Get-CoderPublicKey. One improvement: a private key
 # whose .pub went missing is re-derived rather than regenerated, because
@@ -1112,6 +1367,7 @@ coder_containers() {
 # defeats that policy. A killed container is back seconds later.
 stop_containers() { # timeout remove(0|1) hosts(0|1) dryrun(0|1)
     local timeout="$1" remove="$2" hosts="$3" dryrun="$4" containers id name state status verb action problem
+    local gone=()
     containers="$(coder_containers)"
     if [ -z "$containers" ]; then note darkgray 'No coder containers found.'; fi
 
@@ -1140,7 +1396,10 @@ stop_containers() { # timeout remove(0|1) hosts(0|1) dryrun(0|1)
                 action='failed'; problem='docker rm failed'
             fi
         fi
-        if [ "$action" = failed ]; then warn "$name: $problem"; fi
+        case "$action" in
+            failed) warn "$name: $problem" ;;
+            stopped|removed) gone+=("$name") ;;
+        esac
         RESULTS="${RESULTS}container|$name|$action|$problem
 "
         STOP_SUMMARY="${STOP_SUMMARY}$action
@@ -1148,6 +1407,8 @@ stop_containers() { # timeout remove(0|1) hosts(0|1) dryrun(0|1)
     done 3<<< "$containers"
 
     if [ "$dryrun" = 0 ]; then stop_all_auth_watches; fi
+    # bash 3.2 under set -u calls an empty array unset.
+    if [ "${#gone[@]}" -gt 0 ]; then broker_forget "${gone[@]}"; fi
 
     if [ "$hosts" = 1 ]; then
         if [ -f "$KNOWN_HOSTS" ]; then
@@ -1499,7 +1760,9 @@ usage_coder() {
     forward <port>     add a port forward from another terminal
     url                reprint the last auth URL
     vision             open this folder's Vision in the host browser
-    browser | broker   Windows hosts only: the host Edge window agents drive
+    browser [url]      open the Harness, or url, in the Edge window agents drive
+    broker [verb]      that window's broker: status, start, stop, rotate,
+                       autostart on|off
     doctor             in-container self-test
     pull [--tag T]     fetch the published image, or tag T of it; coder pulls
                        it on first start anyway
@@ -1590,11 +1853,6 @@ coder_main() {
     # bash builtin, AGENTS.md has the story - but typing it should not fail.
     if [ "$cmd" = help ]; then usage_coder; return 0; fi
     is_command "$cmd" || die "unknown command '$cmd' (see coder --help)"
-    # The host browser broker drives Edge on a Windows host (posh-codeWrapper). Accepted here
-    # so the command set matches the psm1's, and refused with the reason.
-    case "$cmd" in
-        browser|broker) die "coder $cmd: the host browser broker runs on Windows hosts only; agents here use the container's headless Chromium" ;;
-    esac
 
     case "$cmd" in
         exec|pwsh)
@@ -1662,6 +1920,7 @@ coder_main() {
             state_put "$KEY_HASH" "$port" "$KEY_NAME" "$KEY_MOUNT" "$KEY_PATH" "$vport" "$hport"
 
             wait_healthy "$KEY_NAME" || true
+            broker_connect "$KEY_NAME"
             stop_auth_watch "$KEY_NAME"
             start_auth_watch "$KEY_NAME" "$port"
 
@@ -1706,6 +1965,19 @@ coder_main() {
             [ -n "$vport" ] || return 1
             exec open "http://localhost:$vport" ;;
 
+        browser)
+            case "$(container_status "$KEY_NAME")" in
+                running) ;;
+                absent)  die "No coder container registered for $KEY_PATH. Run 'coder start' first." ;;
+                *)       die 'Start the container first: coder start' ;;
+            esac
+            load_dotenv
+            browser_command ${rest[0]+"${rest[0]}"} ;;
+
+        broker)
+            load_dotenv
+            broker_command ${rest[@]+"${rest[@]}"} ;;
+
         exec)
             exec_flags
             v=''
@@ -1733,6 +2005,7 @@ coder_main() {
 
         stop)
             docker stop "$KEY_NAME" >/dev/null || die "docker stop failed ($?)"
+            broker_forget "$KEY_NAME"
             note default "stopped $KEY_NAME" ;;
 
         restart)
@@ -1784,6 +2057,7 @@ $n$tab$st$tab$sp$tab$vport$tab$hport$tab$pa"
             docker stop "$KEY_NAME" >/dev/null 2>&1 || true
             docker container remove --force "$KEY_NAME" >/dev/null 2>&1 || true
             stop_auth_watch "$KEY_NAME"
+            broker_forget "$KEY_NAME"
             state_remove "$KEY_HASH"
             note default "removed $KEY_NAME (shared volumes and Vision data left intact)" ;;
 

@@ -6,6 +6,7 @@
 #
 #     ~/.local/share/posh-codeWrapper/<version>/
 #         bin/coder              the driver (dep/macos/bin/coder)
+#         libexec/coder-browser-broker   the host browser broker, downloaded
 #         docker-compose.yml     the compose route to the same image
 #         .env.example           the settings template the .env is seeded from
 #         .coder-root            marks the folder as a Coder root
@@ -36,7 +37,7 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-install-macos.sh [--dry-run] [--force]
+install-macos.sh [--dry-run] [--force] [--no-broker]
 
 Installs coder, killcoder and nukecoder for the current user, or upgrades them.
 
@@ -44,15 +45,19 @@ Installs coder, killcoder and nukecoder for the current user, or upgrades them.
               there (install-windows.ps1 calls this -WhatIf)
   --force     replace an existing ~/.local/bin/coder (or killcoder, nukecoder)
               that this installer did not create
+  --no-broker leave out the browser broker, which lets agents drive Edge on this
+              Mac; they use the container's headless Chromium instead
 EOF
 }
 
 dryrun=0
 force=0
+broker=1
 while [ $# -gt 0 ]; do
     case "$1" in
         -n|--dry-run|-WhatIf|-whatif) dryrun=1 ;;
         -f|--force|-Force) force=1 ;;
+        --no-broker) broker=0 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -99,6 +104,42 @@ json_escape() { # a JSON string body: backslashes, quotes and control characters
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\000-\037'
 }
 
+# The browser broker is a compiled program, so it is a release of this repository rather than a
+# file in it. release.txt pins its version and checksum; the checkout is what vouches for the file.
+broker_version='' broker_sum='' broker_file=''
+read_broker_pin() {
+    local pin="$repo/dep/macos/browser-broker/release.txt" key
+    [ "$broker" = 1 ] && [ -f "$pin" ] || return 0
+    # A shell under Rosetta calls an Apple silicon Mac x86_64.
+    if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then key='SHA256_ARM64'; broker_file='coder-browser-broker-osx-arm64'
+    else key='SHA256_X64'; broker_file='coder-browser-broker-osx-x64'; fi
+    broker_version="$(sed -n 's/^VERSION=//p' "$pin" | tr -d '[:space:]')"
+    broker_sum="$(sed -n "s/^$key=//p" "$pin" | tr -d '[:space:]')"
+}
+broker_matches() { [ "$(shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1)" = "$broker_sum" ]; }
+
+# Puts the pinned broker at $1. Never fails the install: without it agents use headless Chromium.
+broker_fetched=0
+install_broker() { # target file
+    local f url
+    [ -n "$broker_version" ] || return 0
+    mkdir -p "$(dirname "$1")"
+    for f in "$root"/*/libexec/coder-browser-broker; do
+        if [ -f "$f" ] && broker_matches "$f"; then cp "$f" "$1"; chmod 755 "$1"; return 0; fi
+    done
+    url="${CODER_BROKER_BASE_URL:-https://github.com/SpecKit-Coder/Coder/releases/download}/macos-broker-v$broker_version/$broker_file"
+    say "downloading the browser broker $broker_version"
+    if ! curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time "${CODER_BROKER_STALL_SECONDS:-30}" --retry 2 -o "$1" "$url"; then
+        warn "could not download the browser broker from $url. Agents will use the container's headless Chromium; run install-macos.sh again to retry."
+    elif ! broker_matches "$1"; then
+        warn "the browser broker from $url does not have the pinned checksum, so it was not installed. Agents will use the container's headless Chromium."
+    else
+        chmod 755 "$1"; broker_fetched=1
+        return 0
+    fi
+    rm -rf "$(dirname "$1")"
+}
+
 # ------------------------------------------------------------------ source --
 step 'source'
 for p in "${payload[@]}"; do
@@ -134,6 +175,7 @@ state_dir="$(/bin/bash -c 'source "$1" && printf "%s" "$STATE_DIR"' _ "$driver_s
 
 # ----------------------------------------------------------------- install --
 step 'install'
+read_broker_pin
 staging=''
 cleanup() { if [ -n "$staging" ] && [ -d "$staging" ]; then rm -rf "$staging"; fi; }
 trap cleanup EXIT
@@ -149,6 +191,7 @@ fi
 if [ "$dryrun" = 1 ]; then
     if [ -d "$target" ]; then whatif "replace $target"; else whatif "install $target"; fi
     for p in "${payload[@]}"; do say "    ${p%%:*} -> ${p#*:}"; done
+    if [ -n "$broker_version" ]; then say "    browser broker $broker_version (download) -> libexec/coder-browser-broker"; fi
 else
     id="$(date +%s)-$$"
     staging="$root/.staging-$id"
@@ -157,6 +200,7 @@ else
         copy_payload_item "$repo/${p%%:*}" "$staging/${p#*:}"
     done
     chmod 755 "$staging/bin/coder"
+    install_broker "$staging/libexec/coder-browser-broker"
     printf '{\n  "source": "%s",\n  "commit": %s,\n  "version": "%s",\n  "installedAt": "%s",\n  "platform": "macos"\n}\n' \
         "$(json_escape "$repo")" \
         "$(if [ -n "$commit" ]; then printf '"%s"' "$commit"; else printf 'null'; fi)" \
@@ -184,6 +228,16 @@ else
         # The new copy is already live, so a failure here is housekeeping,
         # not a failed install. The next run sweeps it up.
         rm -rf "$old" || warn "could not remove the previous copy at $old"
+    fi
+    if [ -x "$target/libexec/coder-browser-broker" ]; then
+        # The login item names the program by its full path, which holds the version.
+        if [ -f "$HOME/Library/LaunchAgents/com.speckit-coder.browser-broker.plist" ]; then
+            "$target/bin/coder" broker autostart on >/dev/null 2>&1 || warn "could not update the browser broker's login item; run: coder broker autostart on"
+        fi
+        # Not stopped here: that would close the Edge windows it opened.
+        if [ "$broker_fetched" = 1 ] && "$target/libexec/coder-browser-broker" health --state-dir "$state_dir/browser" >/dev/null 2>&1; then
+            say 'a browser broker is running; coder broker stop, then coder, starts the new one'
+        fi
     fi
 fi
 

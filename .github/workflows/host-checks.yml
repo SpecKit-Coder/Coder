@@ -30,6 +30,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: bash dep/scripts/check-macos-host.sh
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet test dep/macos/browser-broker/tests --filter 'Category!=Live'
+      - run: bash dep/scripts/check-macos-broker.sh
 
   windows:
     runs-on: windows-2025

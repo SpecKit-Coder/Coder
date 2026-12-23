@@ -211,16 +211,37 @@ Test-Step 'filter: Target.getTargets is trimmed to allowed pages and the browser
     Assert-Equal 'T1,B' (($o[0].Msg.result.targetInfos | ForEach-Object targetId) -join ',') 'visible targets'
 }
 
-Test-Step 'filter: attach/activate/close/getTargetInfo/expose on a hidden id are refused with a CDP error' {
+Test-Step 'filter: attach/activate/close/getTargetInfo on a hidden id are refused with a CDP error' {
     $t = New-TestFilter -Allowed 'T1'
     $n = 20
-    foreach ($m in 'Target.attachToTarget', 'Target.activateTarget', 'Target.closeTarget', 'Target.getTargetInfo', 'Target.exposeDevToolsProtocol') {
+    foreach ($m in 'Target.attachToTarget', 'Target.activateTarget', 'Target.closeTarget', 'Target.getTargetInfo') {
         $n++
         $o = Send-FromClient $t ([ordered]@{ id = $n; method = $m; params = @{ targetId = 'HARNESS' } })
         Assert-Equal 1 $o.Count "$m count"; Assert-Equal 'Client' $o[0].To "$m destination"
         Assert-Equal $n $o[0].Msg.id "$m id"; Assert-True ($o[0].Msg.error.message -match 'coder broker') "$m error text"
         $ok = Send-FromClient $t ([ordered]@{ id = $n + 100; method = $m; params = @{ targetId = 'T1' } })
         Assert-Equal 'Edge' $ok[0].To "$m on an allowed id"
+    }
+}
+
+Test-Step 'filter: a page''s own session is filtered like the root connection' {
+    $t = New-TestFilter -Allowed 'T1'
+    $null = Send-FromEdge $t (New-Attached 'S1' (New-TargetInfo 'T1'))
+    $o = Send-FromClient $t ([ordered]@{ id = 5; sessionId = 'S1'; method = 'Target.attachToTarget'; params = @{ targetId = 'HARNESS'; flatten = $true } })
+    Assert-Equal 'Client' $o[0].To 'attach destination'; Assert-Equal 'S1' $o[0].Msg.sessionId 'sessionId on the error'
+    $null = Send-FromClient $t ([ordered]@{ id = 6; sessionId = 'S1'; method = 'Target.getTargets'; params = @{} })
+    $r = Send-FromEdge $t ([ordered]@{ id = 6; sessionId = 'S1'; result = @{ targetInfos = @((New-TargetInfo 'T1'), (New-TargetInfo 'HARNESS')) } })
+    Assert-Equal 'T1' (($r[0].Msg.result.targetInfos | ForEach-Object targetId) -join ',') 'visible targets'
+}
+
+Test-Step 'filter: commands that would read host files or bypass the filter are refused' {
+    $t = New-TestFilter -Allowed 'T1'
+    $n = 200
+    foreach ($c in @(@('Target.createTarget', @{ url = 'file:///C:/x' }), @('Page.navigate', @{ url = 'file:///C:/x' }), @('DOM.setFileInputFiles', @{ files = @('C:\x') }),
+                     @('Target.exposeDevToolsProtocol', @{ targetId = 'T1' }), @('Target.sendMessageToTarget', @{ message = '{}' }))) {
+        $n++
+        $o = Send-FromClient $t ([ordered]@{ id = $n; method = $c[0]; params = $c[1] })
+        Assert-Equal 'Client' $o[0].To "$($c[0]) destination"; Assert-True ($o[0].Msg.error.message -match 'coder broker') "$($c[0]) error text"
     }
 }
 
@@ -519,6 +540,13 @@ if (-not $liveBrowser) {
             Assert-Equal 200 $h.Status 'status'; Assert-True $h.Json.ok 'ok'
             $s = Get-Content (Join-Path $stateDir 'broker.json') -Raw | ConvertFrom-Json
             Assert-Equal $brokerProc.Id $s.pid 'pid'; Assert-Equal $script:LivePort $s.port 'port'
+        }
+
+        Test-Step 'live: every allowed Host reaches /health and another gets 421' {
+            foreach ($h in "127.0.0.1:$script:LivePort", "localhost:$script:LivePort", "host.docker.internal:$script:LivePort") {
+                Assert-Equal 200 (Invoke-Broker -Path '/health' -Extra @{ Host = $h }).Status "Host $h"
+            }
+            Assert-Equal 421 (Invoke-Broker -Path '/health' -Extra @{ Host = "evil.example:$script:LivePort" }).Status 'another Host'
         }
 
         Test-Step 'live: a second broker on the same state folder exits at once (single instance)' {

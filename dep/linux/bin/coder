@@ -1626,7 +1626,7 @@ usage_coder() {
     forward <port>     add a port forward from another terminal
     url                reprint the last auth URL
     vision             open this folder's Vision in the host browser
-    browser | broker   Windows hosts only: the host Edge window agents drive
+    browser | broker   Windows and Mac only: the host Edge window agents drive
     doctor             in-container self-test
     pull [--tag T]     fetch the published image, or tag T of it; coder pulls
                        it on first start anyway
@@ -1720,7 +1720,7 @@ coder_main() {
     # The host browser broker drives Edge on a Windows host (posh-codeWrapper). Accepted here
     # so the command set matches the psm1's, and refused with the reason.
     case "$cmd" in
-        browser|broker) die "coder $cmd: the host browser broker runs on Windows hosts only; agents here use the container's headless Chromium" ;;
+        browser|broker) die "coder $cmd: the host browser broker runs on Windows and macOS hosts only; agents here use the container's headless Chromium" ;;
     esac
 
     case "$cmd" in

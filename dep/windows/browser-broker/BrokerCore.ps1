@@ -13,12 +13,13 @@
 # in the Phase 0 spike: leaving out Microsoft.Win32.Primitives fails on
 # WebSocketException's base type).
 $script:CoderBrokerReferences = @(
-    'System.Net.HttpListener', 'System.Net.WebSockets', 'System.Net.WebSockets.Client', 'System.Net.Http',
+    'System.Net.Sockets', 'System.Net.WebSockets', 'System.Net.WebSockets.Client', 'System.Net.Http',
     'System.Net.Primitives', 'System.Collections.Specialized', 'System.Threading', 'System.Private.Uri',
     'System.Runtime', 'System.Collections', 'System.Collections.Concurrent', 'System.Console', 'System.Linq',
     'System.Text.Json', 'System.Memory', 'System.Text.Encoding.Extensions', 'System.Runtime.Extensions',
     'Microsoft.Win32.Primitives', 'System.ComponentModel.Primitives', 'System.Diagnostics.Process',
-    'System.Security.Cryptography', 'System.Text.RegularExpressions', 'System.Threading.Thread'
+    'System.Security.Cryptography', 'System.Text.RegularExpressions', 'System.Threading.Thread',
+    'System.Threading.ThreadPool'
 )
 
 # ------------------------------------------------------------ edge policy --

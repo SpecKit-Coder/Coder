@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The macOS host browser broker. The core is the Windows broker's own file: one copy of the
+       tokens, the request gate and the target filter for both platforms. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>coder-browser-broker</AssemblyName>
+    <RootNamespace>CoderBroker</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Compile Include="../../windows/browser-broker/CoderBrowserBroker.cs" Link="CoderBrowserBroker.cs" />
+  </ItemGroup>
+</Project>
