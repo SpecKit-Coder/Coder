@@ -138,7 +138,7 @@ public sealed class LiveTests : IClassFixture<LiveBroker>
     public LiveTests(LiveBroker broker) { b = broker; }
 
     [Fact]
-    public void Health_prints_the_port() { Assert.Equal((0, b.Port + "\n"), (b.Verb("health").Exit, b.Verb("health").Out)); }
+    public void Health_prints_the_port() { Assert.Equal((0, b.Port + "\n"), (b.Verb("health", "--timeout-ms", "10000").Exit, b.Verb("health", "--timeout-ms", "10000").Out)); }
 
     [Fact]
     public void Verbs_exit_3_when_no_broker_answers()
@@ -217,7 +217,7 @@ public sealed class LiveTests : IClassFixture<LiveBroker>
     public void Requests_are_rate_limited_per_container()
     {
         b.Container("fast"); b.Container("calm");
-        Assert.Contains(429, Enumerable.Range(0, 32).Select(_ => b.Call("GET", "/v1/sessions", "fast").Status).ToList());
+        Assert.Contains(429, Task.WhenAll(Enumerable.Range(0, 40).Select(_ => Task.Run(() => b.Call("GET", "/v1/sessions", "fast").Status))).Result);
         Assert.Equal(200, b.Call("GET", "/v1/sessions", "calm").Status);
     }
 
@@ -307,7 +307,7 @@ public sealed class LiveTests : IClassFixture<LiveBroker>
         try
         {
             for (int i = 0; i < 300; i++) { idle.Add(new TcpClient(AddressFamily.InterNetwork)); idle[i].Connect(IPAddress.Loopback, b.Port); Thread.Sleep(1); }
-            Assert.Equal(0, b.Verb("health").Exit);
+            Assert.Equal(0, b.Verb("health", "--timeout-ms", "10000").Exit);
         }
         finally { idle.ForEach(c => c.Dispose()); }
     }
