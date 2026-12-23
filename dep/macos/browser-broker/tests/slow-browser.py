@@ -42,4 +42,9 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = daemon_threads = True
 
 
-Server(("127.0.0.1", port), Handler).serve_forever()
+try:
+    server = Server(("127.0.0.1", port), Handler)
+except OSError:
+    # Another browser got the port first. Edge runs on without one, and the broker then tries another port.
+    threading.Event().wait()
+server.serve_forever()
