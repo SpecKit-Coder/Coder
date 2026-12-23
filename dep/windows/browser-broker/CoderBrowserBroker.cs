@@ -771,7 +771,7 @@ namespace CoderBroker
         // (4190 and 6679 do load). Ports a Mac or PC may serve itself (NFS, X11) are left out.
         public static readonly int[] RestrictedPorts = { 6665, 6666, 6667, 6668, 6669, 6697, 10080, 6566, 4045, 3659, 5060, 5061, 1719, 1720, 1723 };
         static readonly ConcurrentDictionary<int, byte> Reserved = new ConcurrentDictionary<int, byte>();
-        bool closed;
+        volatile bool closed;
 
         static int Reserve()
         {
@@ -842,8 +842,9 @@ namespace CoderBroker
                     psi.ArgumentList.Add(a);
                 Proc = Process.Start(psi);
                 string ws = null;
-                var deadline = DateTime.UtcNow.AddSeconds(15);
-                while (ws == null && DateTime.UtcNow < deadline && !Proc.HasExited)
+                // A browser's first start on a slow machine takes well over 15 s, and killing it would make the next one as slow.
+                var deadline = DateTime.UtcNow.AddSeconds(45);
+                while (ws == null && !closed && DateTime.UtcNow < deadline && !Proc.HasExited)
                 {
                     try
                     {
@@ -868,7 +869,7 @@ namespace CoderBroker
                 }
                 if (ours) return true;
                 try { Proc.Kill(true); Proc.WaitForExit(5000); } catch (Exception) { }
-                if (ws == null) throw new BrokerError(503, "browser-start-failed", "the browser did not open its debugging port within 15 s");
+                if (ws == null) throw new BrokerError(503, "browser-start-failed", "the browser did not open its debugging port within 45 s");
                 return false;
             }
             finally { if (!ours) { byte _; Reserved.TryRemove(port, out _); EdgePort = 0; } }
@@ -921,9 +922,9 @@ namespace CoderBroker
         /// <summary>For good: a request that is still being answered cannot start it again.</summary>
         public void Close()
         {
+            closed = true;   // before the lock: a launch that holds it gives up
             lock (launchLock)
             {
-                closed = true;
                 if (Alive()) { try { Cdp("Browser.close", null, 3000); } catch (Exception) { } }
                 try { if (Proc != null && !Proc.WaitForExit(5000)) Proc.Kill(true); } catch (Exception) { }
                 Release();

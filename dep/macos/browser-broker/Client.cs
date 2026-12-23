@@ -130,7 +130,7 @@ namespace CoderBroker
             var body = new JsonObject { ["container"] = name };
             if (harness) body["harness"] = true;
             if (!string.IsNullOrEmpty(url)) body["url"] = url;
-            var r = Running() == null ? null : Call("POST", "/v1/admin/open", body, 30000);
+            var r = Running() == null ? null : Call("POST", "/v1/admin/open", body, 60000);
             if (r == null) return NoAnswer();
             return r.Item1 == 200 ? Ok : Fail(Failed, Message(r));
         }
