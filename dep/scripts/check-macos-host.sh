@@ -982,10 +982,12 @@ fi
 version="$(sed -n "s/^CODER_VERSION='\([^']*\)'.*/\1/p" "$driver" | head -n 1)"
 
 # Runs the installer as a new user would: a clean environment whose PATH does
-# not hold ~/.local/bin, and zsh as the login shell.
+# not hold ~/.local/bin, and zsh as the login shell. The broker's download points nowhere, so these
+# need no network; the broker's own installs are further down.
+export_none="CODER_BROKER_BASE_URL=file://$tmp/nowhere"
 install_as() { # home [args...]
     local home="$1"; shift
-    env -i HOME="$home" PATH="/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/zsh TERM=dumb \
+    env -i "$export_none" HOME="$home" PATH="/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/zsh TERM=dumb \
         /bin/bash "$installer" "$@"
 }
 # Runs an installed link from a neutral folder, which is the claim: the
@@ -1146,9 +1148,65 @@ install_as "$home" --dry-run >/dev/null 2>&1 || bad "install-macos.sh --dry-run 
 # PATH already holding ~/.local/bin means no shell file is touched.
 home="$tmp/home4"; mkdir -p "$home"
 check
-env -i HOME="$home" PATH="$home/.local/bin:/usr/bin:/bin" SHELL=/bin/zsh TERM=dumb /bin/bash "$installer" >/dev/null 2>&1 ||
+env -i "$export_none" HOME="$home" PATH="$home/.local/bin:/usr/bin:/bin" SHELL=/bin/zsh TERM=dumb /bin/bash "$installer" >/dev/null 2>&1 ||
     bad "install with ~/.local/bin already on PATH failed"
 [ -e "$home/.zshenv" ] && bad "the installer edited ~/.zshenv although ~/.local/bin was already on PATH"
+
+# --- the browser broker: a pinned download, checked before it is installed. A checkout copy with its
+# own release.txt, and a file:// folder in place of GitHub.
+bsrc="$tmp/broker-src"
+mkdir -p "$bsrc/dep/macos/bin" "$bsrc/dep/macos/browser-broker" "$tmp/releases/macos-broker-v9.9.9"
+cp "$installer" "$repo/docker-compose.yml" "$repo/.env.example" "$repo/.coder-root" "$bsrc/"
+cp "$driver" "$bsrc/dep/macos/bin/coder"
+printf '#!/bin/bash\necho "$*" >> "$HOME/broker.calls"\nexit 3\n' > "$tmp/releases/macos-broker-v9.9.9/coder-browser-broker-osx-arm64"
+cp "$tmp/releases/macos-broker-v9.9.9/coder-browser-broker-osx-arm64" "$tmp/releases/macos-broker-v9.9.9/coder-browser-broker-osx-x64"
+sum="$(shasum -a 256 "$tmp/releases/macos-broker-v9.9.9/coder-browser-broker-osx-arm64" | cut -d' ' -f1)"
+pin() { printf '# a comment\nVERSION=%s\nSHA256_ARM64=%s\nSHA256_X64=%s\n' "$1" "$2" "$2" > "$bsrc/dep/macos/browser-broker/release.txt"; }
+binstall() { # home base-url [args...]
+    local home="$1" base="$2"; shift 2; mkdir -p "$home"
+    env -i HOME="$home" PATH="/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/zsh TERM=dumb CODER_BROKER_BASE_URL="$base" /bin/bash "$bsrc/install-macos.sh" "$@" 2>&1
+}
+with_broker="$(printf '%s\n' $payload_want libexec/coder-browser-broker | LC_ALL=C sort | tr '\n' ' ')"
+vdir=".local/share/posh-codeWrapper/$version"
+
+check; pin 9.9.9 "$sum"; home="$tmp/bhome1"
+out="$(binstall "$home" "file://$tmp/releases")" || bad "installing with a broker failed: $(printf '%s' "$out" | tail -n 5)"
+[ "$(installed_files "$home/$vdir")" = "$with_broker" ] || bad "the install carries '$(installed_files "$home/$vdir")', expected '$with_broker'"
+[ -x "$home/$vdir/libexec/coder-browser-broker" ] || bad "the installed broker is not executable"
+
+# Again with the server gone, and autostart on from an older path: the working copy is kept.
+check
+mkdir -p "$home/Library/LaunchAgents"; printf 'stale' > "$home/Library/LaunchAgents/com.speckit-coder.browser-broker.plist"
+out="$(binstall "$home" "file://$tmp/nowhere")" || bad "a second install without the server failed"
+[ -x "$home/$vdir/libexec/coder-browser-broker" ] || bad "a second install without the server lost the broker"
+case "$out" in *WARNING*broker*) bad "a kept broker was warned about: $out" ;; esac
+grep -qF "$home/$vdir/libexec/coder-browser-broker" "$home/Library/LaunchAgents/com.speckit-coder.browser-broker.plist" || bad "the install did not refresh the autostart file"
+
+check; pin 9.9.9 "$(printf '0%.0s' $(seq 64))"; home="$tmp/bhome2"
+out="$(binstall "$home" "file://$tmp/releases")" || bad "a wrong checksum failed the install"
+[ "$(installed_files "$home/$vdir")" = "$payload_want" ] || bad "a broker with a wrong checksum was installed"
+case "$out" in *'checksum'*) ;; *) bad "a wrong checksum was not reported" ;; esac
+
+check; pin 9.9.9 "$sum"; home="$tmp/bhome3"
+out="$(binstall "$home" "file://$tmp/nowhere")" || bad "an unreachable download failed the install"
+[ "$(installed_files "$home/$vdir")" = "$payload_want" ] || bad "an unreachable download left files behind"
+case "$out" in *'could not download the browser broker'*) ;; *) bad "an unreachable download was not reported: $out" ;; esac
+"$home/$vdir/bin/coder" --version >/dev/null 2>&1 || bad "coder does not run without the broker"
+
+check; home="$tmp/bhome4"
+binstall "$home" "file://$tmp/releases" --no-broker >/dev/null || bad "--no-broker failed"
+[ "$(installed_files "$home/$vdir")" = "$payload_want" ] || bad "--no-broker installed the broker"
+
+check; home="$tmp/bhome5"
+binstall "$home" "file://$tmp/releases" --dry-run >/dev/null || bad "--dry-run with a broker failed"
+[ -z "$(ls -A "$home")" ] || bad "--dry-run with a broker wrote to HOME"
+
+for v in empty missing; do
+    check; home="$tmp/bhome-$v"
+    if [ "$v" = empty ]; then pin '' ''; else rm -f "$bsrc/dep/macos/browser-broker/release.txt"; fi
+    out="$(binstall "$home" "file://$tmp/releases")" || bad "an $v release.txt failed the install"
+    [ "$(installed_files "$home/$vdir")" = "$payload_want" ] || bad "an $v release.txt changed the install"
+done
 
 if [ "$fails" -gt 0 ]; then echo "$fails failure(s)" >&2; exit 1; fi
 echo "macOS host side: ok ($checks checks)"

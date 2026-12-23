@@ -1,0 +1,44 @@
+# Build and publish the macOS browser broker, which install-macos.sh downloads.
+#
+# Push a tag macos-broker-v<version>, then copy the version and both checksums from the release into
+# dep/macos/browser-broker/release.txt. Until that is merged, nobody's install changes.
+name: Release macOS browser broker
+
+on:
+  push:
+    tags: ['macos-broker-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet test dep/macos/browser-broker/tests --filter 'Category!=Live'
+      - run: bash dep/scripts/check-macos-broker.sh
+      - name: Build and sign
+        run: |
+          mkdir out
+          for rid in osx-arm64 osx-x64; do
+            dotnet publish dep/macos/browser-broker/coder-browser-broker.csproj -c Release -r "$rid" --self-contained \
+              -p:PublishSingleFile=true -p:DebugType=none -o "build/$rid"
+            cp "build/$rid/coder-browser-broker" "out/coder-browser-broker-$rid"
+            codesign --force --sign - "out/coder-browser-broker-$rid"
+            codesign --verify --strict "out/coder-browser-broker-$rid"
+          done
+          cd out && shasum -a 256 coder-browser-broker-* | tee SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Not "latest": that is the coder image's release.
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --latest=false \
+            --title "macOS browser broker ${GITHUB_REF_NAME#macos-broker-v}" \
+            --notes "The host browser broker for macOS. install-macos.sh downloads it; there is nothing to install by hand."
