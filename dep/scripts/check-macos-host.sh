@@ -984,6 +984,10 @@ check; bnew
 brk 'coder_containers() { printf "i1|n1|running|Up\ni2|n2|exited|Exited\n"; }; RESULTS="" STOP_SUMMARY=""; stop_containers 1 0 0 1; stop_containers 1 0 0 0' >/dev/null
 [ "$(grep '^broker forget' "$BHOME/calls")" = "broker forget n1 --state-dir $BHOME/.config/coder/browser" ] || bad "killcoder's forget: $(grep '^broker' "$BHOME/calls")"
 check; bnew
+# Installing again is no cure while no broker is released; the installer says which it is.
+out="$(bcmd 'broker start' CODER_BROKER_BIN=/nonexistent)" && bad "coder broker start succeeded without the program"
+case "$out" in *'not installed; install-macos.sh installs it, or says why it cannot'*) ;; *) bad "coder broker without the program: $out" ;; esac
+check; bnew
 brk 'broker_forget c1; echo "rc=$?"' CODER_BROKER_BIN=/nonexistent | grep -qx 'rc=0' || bad "teardown fails without the broker program"
 
 if [ -f "$repo/dep/linux/bin/coder" ]; then
@@ -1229,6 +1233,11 @@ for v in empty missing; do
     if [ "$v" = empty ]; then pin '' ''; else rm -f "$bsrc/dep/macos/browser-broker/release.txt"; fi
     out="$(binstall "$home" "file://$tmp/releases")" || bad "an $v release.txt failed the install"
     [ "$(installed_files "$home/$vdir")" = "$payload_want" ] || bad "an $v release.txt changed the install"
+    case "$v:$out" in
+        empty:*'no browser broker has been released for macOS yet'*) ;;
+        empty:*) bad "an install without a published broker does not say so" ;;
+        *'has been released'*) bad "a checkout without the broker talks about its release" ;;
+    esac
 done
 
 if [ "$fails" -gt 0 ]; then echo "$fails failure(s)" >&2; exit 1; fi
