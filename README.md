@@ -191,6 +191,20 @@ A container made before Vision existed has no port. `coder` says so and shows no
 
 If Vision stops or crashes, the container restarts it by itself and stays healthy, so your shell is not affected.
 
+### Let agents use your browser
+
+On Windows and macOS, agents can open pages in a real Edge window on your computer, so a site you sign in to there works for them too. `coder` starts the browser broker that makes this possible. An agent sees only the tabs opened for its own container, never your other tabs.
+
+```
+coder browser                  open the Harness in this project's Edge window
+coder browser https://...      open a page there for the agent
+coder broker                   is the broker running?
+coder broker stop              stop it and close its Edge windows
+coder broker autostart on      start it when you sign in to your computer
+```
+
+Without the broker, and on Linux, agents use a hidden browser inside the container. Set `CODER_BROWSER=local` in your settings file to always do that.
+
 ## 5. Changing settings later
 
 A container keeps the settings it was created with, so editing `.env` does nothing until you recreate the container:
