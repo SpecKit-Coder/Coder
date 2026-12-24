@@ -6,7 +6,7 @@ The Codex CLI (`@openai/codex`) is the terminal agent at level 1 of `CODER_AGENT
 
 - npm package `@openai/codex`, installed globally in the `nodetools` stage at `ARG CODEX_VERSION=latest` (never pinned; `check-codex.sh` fails a pin). The binary is `/opt/nodetools/bin/codex`; `/usr/local/bin/codex` is the launcher in front of it.
 - The launcher (`dep/docker/bin/codex`) exports each slot's key from `/run/coder/llm/<slot>.key` as `CODER_LLM_KEY_<SLOT>`, starts the genai compat shim if it is not answering, passes the corporate CA as `CODEX_CA_CERTIFICATE`, and puts every line of `/run/coder/codex/args` in front of your own arguments as a `-c` override.
-- `coder-render-codex` writes that args file at every boot (and when run by hand): one `coder-<slot>` provider per slot, all with `wire_api = "responses"`; `approval_policy = "never"` and `sandbox_mode = "danger-full-access"`; the work folder trusted; and the MCP servers below.
+- `coder-render-codex` writes that args file at every boot (and when run by hand): one `coder-<slot>` provider per slot, all with `wire_api = "responses"`; `approval_policy = "never"` and `sandbox_mode = "danger-full-access"`; the work folder trusted; and the MCP servers below. The work folder is `CODER_WORKDIR`, your whole profile at `/work/home`, so at launch the `codex` wrapper narrows both the trusted folder and the document tools' root to the git repository you are in (or `-C` names), else to that folder itself.
 - MEASURED: a `-c` given after the `exec` subcommand (`codex exec -c k=v "..."`) replaces the launcher's overrides rather than adding to them, and Codex then starts on its built-in OpenAI provider. Give overrides before the subcommand: `codex -c k=v exec "..."`.
 
 ## Routes
@@ -43,7 +43,7 @@ Why the prompt is replaced: MEASURED, Codex's bundled prompt is 21 KB written fo
 | `mcp__workspace__write_file`, `mcp__workspace__edit_file` | coder-workspace-mcp | Writes a whole file, or replaces one exact snippet. A model writes these JSON arguments far more reliably than a patch grammar. |
 | `mcp__playwright__*` | coder-playwright-mcp | The browser, when the image has Chromium. |
 
-`coder-workspace-mcp` (`dep/docker/bin/coder-workspace-mcp`) is a stdio MCP server registered as `mcp_servers.workspace` with `--root <CODER_WORKDIR>`: every path must resolve inside that folder, symlinks followed. The shell is not confined (`danger-full-access`). The document libraries (mammoth, exceljs, jszip, turndown) come from `/opt/nodetools`, and poppler-utils from the final apt layer.
+`coder-workspace-mcp` (`dep/docker/bin/coder-workspace-mcp`) is a stdio MCP server registered as `mcp_servers.workspace` with `--root <the repository or folder codex was started in>`: every path must resolve inside that folder, symlinks followed. The shell is not confined (`danger-full-access`). The document libraries (mammoth, exceljs, jszip, turndown) come from `/opt/nodetools`, and poppler-utils from the final apt layer.
 
 Shown to a model behind the text protocol, Codex's approval fields (`sandbox_permissions`, `justification`, `prefix_rule` and the like) and the tools no text model needs (MCP resource browsing, goals, sub-agents) are left out of the list. Codex still runs any of them if called.
 

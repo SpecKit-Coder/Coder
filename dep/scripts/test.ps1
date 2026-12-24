@@ -105,14 +105,182 @@ try {
 
     Test-Step 'module imports and Get-CoderKey is stable' {
         Import-Module $manifest -Force
-        $a = Get-CoderKey -Path $repo
-        $b = Get-CoderKey -Path $repo
+        $a = Get-CoderKey
+        $b = Get-CoderKey
         if ($a.Hash -ne $b.Hash)      { throw 'hash is not deterministic' }
-        if ($a.Name -notmatch '^coder-') { throw "unexpected container name $($a.Name)" }
         if ($a.BasePort -lt 22000 -or $a.BasePort -ge 24000) { throw "port $($a.BasePort) out of range" }
-        try { Get-CoderKey -Path (Join-Path $repo 'no-such-folder') | Out-Null
-              throw 'a missing path should have thrown' }
-        catch { if ($_.Exception.Message -notlike 'Project folder not found*') { throw $_ } }
+    }
+
+    Test-Step 'one container per user, whatever folder coder runs in' {
+        $m = Get-Module posh-codeWrapper
+        $tmp = New-ScratchDir
+        try {
+            $r = & $m {
+                param($Scratch)
+                $saved = $script:HomeDir
+                $home1 = Join-Path $Scratch 'My Name'; $home2 = Join-Path $Scratch 'My Name2'
+                $app = Join-Path $home1 'src/my app'
+                foreach ($d in $app, (Join-Path $home2 'x'), (Join-Path $home1 '.ssh/keys'), (Join-Path $home1 '.config/gh'), (Join-Path $home1 'dot/aws')) {
+                    $null = New-Item -ItemType Directory -Force $d }
+                $kind = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+                $null = New-Item -ItemType $kind -Path (Join-Path $Scratch 'homelink') -Target $home1
+                $null = New-Item -ItemType $kind -Path (Join-Path $Scratch 'srclink') -Target (Join-Path $home1 'src')
+                $null = New-Item -ItemType $kind -Path (Join-Path $home1 '.aws') -Target (Join-Path $home1 'dot/aws')
+                $throws = { param($b) try { $null = & $b; 'did not throw' } catch { $_.Exception.Message } }
+                try {
+                    $script:HomeDir = $home1
+                    $key = Get-CoderKey
+                    Push-Location $app;     try { $fromApp = Get-CoderKey; $here = Get-CoderSessionDir -Key $key } finally { Pop-Location }
+                    Push-Location $Scratch; try { $fromOut = Get-CoderKey; $out = Get-CoderSessionDir -Key $key } finally { Pop-Location }
+                    $script:HomeDir = Join-Path $Scratch 'homelink'; $linked = Get-CoderKey
+                    $script:HomeDir = $home2; $other = Get-CoderKey
+                    $script:HomeDir = $home1
+                    [pscustomobject]@{
+                        Home = $home1; Key = $key; Names = @($fromApp.Name, $fromOut.Name, $linked.Name); Other = $other.Name
+                        Real = Resolve-CoderRealPath $home1
+                        Dirs = [ordered]@{
+                            "$here" = '/work/home/src/my app'; "out:$out" = 'out:/work/home'
+                            "home:$(Get-CoderSessionDir -Key $key -Path $home1)" = 'home:/work/home'
+                            "prefix:$(Get-CoderSessionDir -Key $key -Path (Join-Path $home2 'x'))" = 'prefix:/work/home'
+                            "link:$(Get-CoderSessionDir -Key $key -Path (Join-Path $Scratch 'srclink'))" = 'link:/work/home/src'
+                            "hidden:$(Get-CoderSessionDir -Key $key -Path (Join-Path $home1 '.ssh/keys'))" = 'hidden:/work/home'
+                        }
+                        Case = $(if ($IsWindows) { Get-CoderSessionDir -Key $key -Path $app.ToUpperInvariant() } else { '/work/home/src/my app' })
+                        Hidden = @(Get-CoderHiddenDir -Key $key) -join '|'
+                        Missing = & $throws { Get-CoderSessionDir -Key $key -Path (Join-Path $Scratch 'nope') }
+                        NoHome  = & $throws { Get-CoderKey -ProfilePath (Join-Path $Scratch 'nope') }
+                        Empty   = & $throws { Get-CoderKey -ProfilePath '' }
+                        Root    = & $throws { Get-CoderKey -ProfilePath ([IO.Path]::GetPathRoot($Scratch)) }
+                        Unc     = & $throws { Get-CoderKey -ProfilePath '\\server\homes\me' }
+                        Isolate = & $throws { Invoke-Coder start -IsolateNodeModules }
+                        On      = Get-CoderHideCredential -DotEnv @{}
+                        Off     = Get-CoderHideCredential -DotEnv @{ CODER_HIDE_CREDENTIALS = 'OFF' }
+                        Maybe   = & $throws { Get-CoderHideCredential -DotEnv @{ CODER_HIDE_CREDENTIALS = 'maybe' } }
+                    }
+                } finally { $script:HomeDir = $saved }
+            } $tmp
+        } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+        if ($r.Key.Name -notmatch '^coder-home-[0-9a-f]{8}$') { throw "container name '$($r.Key.Name)'" }
+        if ($r.Key.Mount -ne '/work/home' -or $r.Key.Path -ne $r.Real) { throw "mounts '$($r.Key.Path)' at '$($r.Key.Mount)', expected '$($r.Real)' at /work/home" }
+        if (@($r.Names | Where-Object { $_ -ne $r.Key.Name })) { throw "the current folder or a link changed the container: $($r.Names -join ', ')" }
+        if ($r.Other -eq $r.Key.Name) { throw 'two users share one container' }
+        foreach ($d in $r.Dirs.GetEnumerator()) { if ($d.Key -cne $d.Value) { throw "opens in '$($d.Key)', expected '$($d.Value)'" } }
+        if ($r.Case -cne '/work/home/src/my app') { throw "a folder typed in another case opens in '$($r.Case)'" }
+        if ($r.Hidden -cne '.config/gh|.ssh|dot/aws') { throw "hidden folders: '$($r.Hidden)'" }
+        if ($r.On -ne 'on' -or $r.Off -ne 'off') { throw "CODER_HIDE_CREDENTIALS resolved to '$($r.On)' and '$($r.Off)'" }
+        $said = [ordered]@{ Missing = 'Folder not found*'; NoHome = '*user profile*'; Empty = '*user profile*'; Root = '*user profile*'
+                            Unc = '*user profile*network*'; Isolate = '*one container*'; Maybe = '*on or off*' }
+        foreach ($s in $said.GetEnumerator()) { if ($r.($s.Key) -notlike $s.Value) { throw "$($s.Key): '$($r.($s.Key))'" } }
+    }
+
+    Test-Step 'coder creates the container once, then reuses it' {
+        # Whole Invoke-Coder runs over a docker that remembers the container.
+        $m = Get-Module posh-codeWrapper
+        $tmp = New-ScratchDir
+        try {
+            $r = & $m {
+                param($Scratch)
+                $names = 'HomeDir','AgentHome','StateDir','StateFile','SshExe'
+                $vars = @{}; foreach ($n in $names) { $vars[$n] = Get-Variable -Name $n -Scope Script -ValueOnly }
+                $fns = @{}
+                foreach ($n in 'Test-CoderPortFree','Assert-CoderSsh','Get-CoderPublicKey','Get-CoderDotEnv','Assert-CoderImage','Test-CoderImageHarness',
+                               'Show-CoderProviderGap','Show-CoderEnvDrift','Wait-CoderHealthy','Start-CoderAuthWatch','Connect-CoderBrowserBroker',
+                               'Show-CoderHarnessUrl','Show-CoderVisionUrl','Get-CoderExecFlags') { $fns[$n] = (Get-Item "Function:\$n").ScriptBlock }
+                function script:Test-CoderPortFree { param([int]$Port) $script:T.Busy -notcontains $Port }
+                function script:Get-CoderPublicKey { 'ssh-ed25519 K' }
+                function script:Get-CoderDotEnv { $script:T.DotEnv }
+                function script:Get-CoderExecFlags { '-i' }
+                foreach ($n in 'Assert-CoderSsh','Assert-CoderImage','Test-CoderImageHarness','Show-CoderProviderGap','Show-CoderEnvDrift',
+                               'Wait-CoderHealthy','Start-CoderAuthWatch','Connect-CoderBrowserBroker','Show-CoderHarnessUrl','Show-CoderVisionUrl') {
+                    Set-Item "Function:\script:$n" { }
+                }
+                function script:docker {
+                    Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
+                    $script:T.Log.Add("$args")
+                    if ($args[0] -eq 'inspect') {
+                        if ($args -contains '{{.State.Status}}') {
+                            if ($script:T.Status) { $script:T.Status } else { Set-Variable -Name LASTEXITCODE -Value 1 -Scope Global } }
+                        elseif ($args -contains '{{json .Config.Labels}}') { @{ 'coder.hidden' = $script:T.Hidden } | ConvertTo-Json -Compress }
+                    }
+                    elseif ($args[0] -eq 'rm') { $script:T.Status = $null }
+                    elseif ($args[0] -eq 'port') { if ($script:T.Port) { "127.0.0.1:$($script:T.Port)" } }
+                    elseif ($args[0] -eq 'ps') { $script:T.Ps }
+                    elseif ($args[0] -eq 'run') {
+                        $script:T.Status = 'running'
+                        if ($script:T.Raced) {
+                            Set-Variable -Name LASTEXITCODE -Value 125 -Scope Global
+                            'docker: Error response from daemon: Conflict. The container name "/x" is already in use by container "abc".'
+                        } elseif ($script:T.Denied -and "$args".Contains("/work/home/$($script:T.Denied):ro")) {
+                            Set-Variable -Name LASTEXITCODE -Value 125 -Scope Global
+                            $script:T.Status = 'created'
+                            "docker: Error response from daemon: error mounting `"tmpfs`" to rootfs at `"/work/home/$($script:T.Denied)`": openat2: $($script:T.Why)"
+                        } else { $script:T.Run = @($args); 'abc123' }
+                    }
+                    elseif ($args[0] -eq 'exec') { $script:T.Exec = @($args) }
+                }
+                function script:CoderTestSsh { $script:T.Ssh = @($args | ForEach-Object { $_ }) }
+                $world = {
+                    param([hashtable]$Set, [string]$Folder, [scriptblock]$Do)
+                    $script:T = @{ Status = $null; Port = $null; Hidden = '.ssh'; Busy = @(); Ps = $null; Raced = $false; Denied = $null; Why = 'permission denied'; DotEnv = @{ CODER_AGENT_HARNESS = '1' }
+                                   Run = @(); Exec = @(); Ssh = @(); Log = [System.Collections.Generic.List[string]]::new() }
+                    foreach ($k in $Set.Keys) { $script:T[$k] = $Set[$k] }
+                    Push-Location $Folder
+                    try { $text = (& $Do 3>&1 6>&1 | ForEach-Object { "$_" }) -join "`n" } catch { $text = "threw: $($_.Exception.Message)" } finally { Pop-Location }
+                    $pairs = @(for ($i = 0; $i -lt $script:T.Run.Count - 1; $i++) { if ("$($script:T.Run[$i])" -like '--*') { "$($script:T.Run[$i]) $($script:T.Run[$i + 1])" } })
+                    [pscustomobject]@{ Text = $text; Pairs = $pairs; Exec = $script:T.Exec; Ssh = $script:T.Ssh; Log = $script:T.Log.ToArray() }
+                }
+                try {
+                    $home1 = Join-Path $Scratch 'me'; $app = Join-Path $home1 'src/my app'
+                    foreach ($d in $app, (Join-Path $home1 '.ssh')) { $null = New-Item -ItemType Directory -Force $d }
+                    $script:HomeDir = $home1; $script:AgentHome = Join-Path $home1 '.coder'
+                    $script:StateDir = Join-Path $Scratch 'state'; $script:StateFile = Join-Path $script:StateDir 'state.json'
+                    $script:SshExe = 'CoderTestSsh'
+                    $up = @{ Status = 'running'; Port = 23456 }
+                    [pscustomobject]@{
+                        Home  = (Get-CoderKey).Path
+                        First = & $world @{ Ps = @("coder-app-0000002a`tcoder.managed=1", "coder-home-x`tcoder.managed=1,coder.scope=home") } $app { Invoke-Coder start }
+                        Off   = & $world @{ DotEnv = @{ CODER_AGENT_HARNESS = '1'; CODER_HIDE_CREDENTIALS = 'off' } } $app { Invoke-Coder start }
+                        Again = & $world $up $Scratch { Invoke-Coder start }
+                        Shell = & $world $up $app { Invoke-Coder }
+                        Second = & $world ($up + @{ Busy = @(3000, 5173) }) $home1 { Invoke-Coder }
+                        Raced = & $world @{ Raced = $true; Port = 23999 } $home1 { Invoke-Coder }
+                        Denied = & $world @{ Denied = '.ssh' } $home1 { Invoke-Coder start }
+                        Broken = & $world @{ Denied = '.ssh'; Why = 'no space left on device' } $home1 { Invoke-Coder start }
+                        Drift = & $world ($up + @{ Hidden = '.aws' }) $home1 { Invoke-Coder start }
+                        Exec  = & $world $up $app { Invoke-Coder exec 'ls -la' }
+                        Pwsh  = & $world $up $app { Invoke-Coder pwsh Get-Location }
+                        Named = & $world $up $Scratch { Invoke-Coder exec pwd -Path $app }
+                    }
+                } finally {
+                    Remove-Item Function:\docker, Function:\CoderTestSsh -ErrorAction SilentlyContinue
+                    foreach ($n in $fns.Keys) { Set-Item "Function:\script:$n" $fns[$n] }
+                    foreach ($n in $vars.Keys) { Set-Variable -Name $n -Value $vars[$n] -Scope Script }
+                    Remove-Variable -Name T -Scope Script -ErrorAction SilentlyContinue
+                }
+            } $tmp
+        } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+        foreach ($want in "--volume $($r.Home):/work/home", '--env CODER_WORKDIR=/work/home', '--hostname coder', '--label coder.scope=home',
+                          '--label coder.hidden=.ssh', '--tmpfs /work/home/.ssh:ro,size=4k,mode=0555') {
+            if ($r.First.Pairs -cnotcontains $want) { throw "the first start does not pass '$want'" }
+        }
+        if (@($r.First.Pairs | Where-Object { $_ -like '--tmpfs *' }).Count -ne 1) { throw 'a folder that is not on the host was hidden, which creates it there' }
+        if ($r.First.Text -like '*already running*') { throw "the first start said: $($r.First.Text)" }
+        if ($r.First.Text -notlike '*docker rm -f coder-app-0000002a*' -or $r.First.Text -like '*coder-home-x*') { throw "old containers were not named: $($r.First.Text)" }
+        if ($r.First.Log -match '^(rm|stop|container) ') { throw 'a start touched old containers' }
+        if ($r.Off.Pairs -like '--tmpfs *' -or $r.Off.Pairs -cnotcontains '--label coder.hidden=off') { throw 'CODER_HIDE_CREDENTIALS=off was not applied' }
+        foreach ($n in 'Again','Shell','Second','Exec','Pwsh') { if ($r.$n.Log -match '^(run|start) ') { throw "$n started a container although one is running" } }
+        if ($r.Again.Text -notlike '*is already running on 127.0.0.1:23456*' -or $r.Again.Text -like '*credential*') { throw "coder start with one running said: $($r.Again.Text)" }
+        if ($r.Shell.Ssh[-1] -cne "CODER_WORKDIR='/work/home/src/my app' bash -l") { throw "the session opens with: $($r.Shell.Ssh[-1])" }
+        if ($r.Shell.Ssh -notcontains '23456' -or $r.Shell.Ssh -notcontains '3000:localhost:3000') { throw "ssh arguments: $($r.Shell.Ssh -join ' ')" }
+        if ($r.Second.Ssh -like '*:localhost:*') { throw 'a second session forwards ports that are taken' }
+        if ($r.Raced.Ssh -notcontains '23999') { throw "losing the race to create the container: $($r.Raced.Text)" }
+        if ($r.Denied.Text -like 'threw:*' -or $r.Denied.Pairs -like '--tmpfs *' -or $r.Denied.Pairs -cnotcontains '--label coder.hidden=.ssh') { throw "a folder docker may not open: $($r.Denied.Text)" }
+        if ($r.Broken.Text -notlike 'threw:*no space left*' -or @($r.Broken.Log -match '^run ').Count -ne 1 -or -not ($r.Broken.Log -match '^rm ')) { throw "a failed docker run: $($r.Broken.Text)" }
+        foreach ($n in $r.PSObject.Properties.Name) { if ($n -notin 'Home','Broken' -and $r.$n.Text -like '*threw:*') { throw "${n}: $($r.$n.Text)" } }
+        if ($r.Drift.Text -notlike '*.ssh*coder clean; coder start*') { throw "a credential folder the container still shows was not reported: $($r.Drift.Text)" }
+        foreach ($n in 'Exec','Pwsh','Named') { if ($r.$n.Exec -cnotcontains 'CODER_WORKDIR=/work/home/src/my app') { throw "$n does not start in the folder: $($r.$n.Exec -join ' ')" } }
     }
 
     Test-Step 'the import splash names its commands and can be silenced' {
@@ -573,7 +741,7 @@ try {
         try {
             $r = & $m {
                 param($Root, $Scratch)
-                $key   = Get-CoderKey -Path $Root
+                $key   = Get-CoderKey -ProfilePath $Root
                 $saved = @{ Free = ${function:Test-CoderPortFree}; HomeDir = $script:HomeDir; AgentHome = $script:AgentHome
                             StateDir = $script:StateDir; StateFile = $script:StateFile }
                 $script:CoderTestLabels = '{}'
@@ -594,6 +762,7 @@ try {
                     $script:AgentHome = Join-Path $Scratch '.coder'
                     $script:StateDir  = $Scratch
                     $script:StateFile = Join-Path $Scratch 'state.json'
+                    $key = Get-CoderKey
                     $out = [ordered]@{ Key = $key }
 
                     # A record saved before visionPort existed, and another
@@ -687,7 +856,7 @@ try {
         if ($r.List.Count -ne 2 -or $vision['coder-new-00000001'] -ne 'http://localhost:24321' -or $vision['coder-old-00000002']) {
             throw "coder list read the Vision labels as: $(($vision.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')"
         }
-        if ($r.ListNote -notlike '*no Vision port on coder-old-00000002*coder clean; coder start*') { throw "coder list gave no recreate note: '$($r.ListNote)'" }
+        if ($r.ListNote -notlike '*no Vision port on coder-old-00000002*docker rm -f coder-old-00000002*') { throw "coder list gave no recreate note: '$($r.ListNote)'" }
     }
 
     Test-Step 'coder list and coder status keep their table form' {
@@ -741,8 +910,9 @@ try {
                     $projects.listed.path = $WinPath
                     Save-CoderState ([pscustomobject]@{ version = 1; projects = $projects })
                     $out.LongList   = (Invoke-Coder list 3>$null 6>$null | Out-String -Width 120)
-                    $out.LongStatus = (Invoke-Coder status -Path $LongFolder 3>$null 6>$null | Out-String -Width 120)
-                    $out.LongFolder = (Get-CoderKey -Path $LongFolder).Path
+                    $script:HomeDir = $LongFolder
+                    $out.LongStatus = (Invoke-Coder status 3>$null 6>$null | Out-String -Width 120)
+                    $out.LongFolder = (Get-CoderKey).Path
                     [pscustomobject]$out
                 } finally {
                     Remove-Item Function:\docker -ErrorAction SilentlyContinue
@@ -799,7 +969,7 @@ try {
         try {
             $r = & $m {
                 param($Root, $Scratch)
-                $key   = Get-CoderKey -Path $Root
+                $key   = Get-CoderKey -ProfilePath $Scratch
                 $saved = @{ HomeDir = $script:HomeDir; AgentHome = $script:AgentHome; KnownHosts = $script:KnownHosts
                             StateDir = $script:StateDir; StateFile = $script:StateFile }
                 function script:docker {
@@ -1407,7 +1577,7 @@ try {
         $wRoot = Join-Path ([IO.Path]::GetTempPath()) "coder-wrap-live-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
         $wState = Join-Path $wRoot 'state'; $wStub = New-StubDocker (Join-Path $wRoot 'stub')
         $wProject = New-Item -ItemType Directory -Force (Join-Path $wRoot 'project')
-        $wKey = Get-CoderKey -Path $wProject.FullName
+        $wKey = Get-CoderKey
         Set-StubContainer (Join-Path $wRoot 'stub') $wKey.Name $wKey.Hash 3994
         # Module-scope setup: a scratch broker folder, the stub docker for the
         # broker's own lookups, and a docker function standing in for the

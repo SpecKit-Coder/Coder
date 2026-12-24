@@ -404,8 +404,8 @@ if [ "$dryrun" = 0 ]; then
 
       open -e $env_file     # provider key and settings
       coder pull            # fetch the published image (coder also pulls it on first start)
-      cd <your project>
-      coder                 # start this folder's container and open a shell
+      cd <any folder in your profile>
+      coder                 # open a shell in your container, in that folder
 
   Re-run install-macos.sh after a git pull of this checkout to upgrade the tool. $env_file is never overwritten.
 EOF

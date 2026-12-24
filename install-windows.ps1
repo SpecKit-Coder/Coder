@@ -287,8 +287,8 @@ if (-not $WhatIfPreference) {
 
       notepad $envFile     # provider key and settings (CODER_IMAGE_TAG picks a release)
       coder pull           # fetch the published image (or let the first coder pull it)
-      cd <your project>
-      coder                # start this folder's container and open a shell
+      cd <any folder in your profile>
+      coder                # open a shell in your container, in that folder
 
   Re-run install-windows.ps1 after updating the checkout to upgrade the module. $envFile is never overwritten.
 "@ -ForegroundColor Gray

@@ -302,9 +302,9 @@ check
 got="$(env -i HOME="$tmp/mount-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
     source "$0"
     docker() { printf "%s\n" "$@" > "$HOME/run.argv"; }
-    KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
+    KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/home
     DOTENV_LINES=CODER_AGENT_HARNESS=2
-    new_container 22000 key 0 24000 26000
+    new_container 22000 key 24000 26000
     grep -A1 -x -- --volume "$HOME/run.argv" | grep "/\.coder/"
     ls "$HOME/.coder"' "$driver" 2>&1)"
 want="$tmp/mount-home/.coder/cdx:/home/coder/.codex
@@ -325,10 +325,10 @@ check
 got="$(env -i HOME="$tmp/mount-shuffled" PATH="$BASE_PATH" "$BASH_BIN" -c '
     source "$0"
     docker() { printf "%s\n" "$@" > "$HOME/run.argv"; }
-    KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
+    KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/home
     DOTENV_LINES=CODER_AGENT_HARNESS=2
     AGENT_MOUNTS=(cld:4:/w cop:2:/x agents:1:/y)
-    new_container 22000 key 0 24000 26000
+    new_container 22000 key 24000 26000
     grep -A1 -x -- --volume "$HOME/run.argv" | grep "/\.coder/" | grep -v -e /data/vision -e /home/coder/.config/cdh' "$driver" 2>&1)"
 want="$tmp/mount-shuffled/.coder/cop:/x
 $tmp/mount-shuffled/.coder/agents:/y"
@@ -340,9 +340,9 @@ check
 got="$(env -i HOME="$tmp/vision-mount-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
     source "$0"
     docker() { printf "%s\n" "$@" > "$HOME/run.argv"; if [ -d "$HOME/.coder/vision/$KEY_NAME" ]; then echo existed > "$HOME/existed"; fi; }
-    KEY_NAME=coder-demo-0000abcd KEY_SAFE=demo KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/demo
+    KEY_NAME=coder-demo-0000abcd KEY_SAFE=demo KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/home
     DOTENV_LINES=CODER_AGENT_HARNESS=1
-    new_container 22000 key 0 24123 26123
+    new_container 22000 key 24123 26123
     cat "$HOME/existed"
     grep -A1 -x -- --volume "$HOME/run.argv" | grep /data/vision
     ls "$HOME/.coder/vision"' "$driver" 2>&1)"
@@ -357,9 +357,9 @@ check
 got="$(env -i HOME="$tmp/vision-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
     source "$0"
     docker() { printf "%s\n" "$@" > "$HOME/run.argv"; }
-    KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
+    KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/home
     DOTENV_LINES=CODER_AGENT_HARNESS=1
-    new_container 22000 key 0 24123 26123
+    new_container 22000 key 24123 26123
     awk "p { print p \" \" \$0 } { p = (\$0 ~ /^--/) ? \$0 : \"\" }" "$HOME/run.argv" | grep 24123' "$driver" 2>&1)"
 want='--label coder.vision.port=24123
 --publish 127.0.0.1:24123:9999
@@ -372,9 +372,9 @@ check
 got="$(env -i HOME="$tmp/vision-home" PATH="$BASE_PATH" "$BASH_BIN" -c '
     source "$0"
     docker() { printf "%s\n" "$@" > "$HOME/run.argv"; }
-    KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
+    KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/home
     DOTENV_LINES=CODER_AGENT_HARNESS=1
-    new_container 22000 key 0 24123 26123
+    new_container 22000 key 24123 26123
     grep -c CODER_HOST_OS "$HOME/run.argv"' "$driver" 2>&1)"
 [ "$got" = 0 ] || bad "new_container passes CODER_HOST_OS; only the Windows wrapper may ($got)"
 
@@ -453,7 +453,7 @@ got="$(cd "$lhome/proj" && env -i HOME="$lhome" PATH="$BASE_PATH" "$BASH_BIN" -c
         esac
         return 0
     }
-    coder_key "$PWD"
+    coder_key
     v="$HOME/.coder/vision/$KEY_NAME"
     mkdir -p "$v" "$HOME/.coder/cdx"
     echo kept > "$v/vision.db"
@@ -464,50 +464,220 @@ got="$(cd "$lhome/proj" && env -i HOME="$lhome" PATH="$BASE_PATH" "$BASH_BIN" -c
 [ "$got" = 'kept
 kept' ] || bad "clean and nukecoder should leave ~/.coder alone, got: $(echo $got)"
 
-# Identity.
-key_name() { env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" "$BASH_BIN" -c 'source "$0"; coder_key "$1"; printf "%s" "$KEY_NAME"' "$driver" "$1"; }
-mkdir -p "$tmp/keys/My App!!" "$tmp/keys/---" "$tmp/keys/_under"
+# Identity: one container per user, keyed by the profile folder, whatever folder `coder` is typed in.
+uhome="$tmp/Users/My Name"
+mkdir -p "$uhome/src/my app" "$uhome/Src2" "$tmp/Users/My Name2/x" "$tmp/elsewhere"
+key_all='coder_key; printf "%s|%s|%s|%s|%s|%s" "$KEY_NAME" "$KEY_HASH" "$KEY_BASEPORT" "$KEY_MOUNT" "$KEY_VISION_BASEPORT" "$KEY_PATH"'
+at_home() { # home folder snippet [args...]
+    local h="$1" d="$2" s="$3"; shift 3
+    (cd "$d" && env -i HOME="$h" PATH="$BASE_PATH" "$BASH_BIN" -c 'source "$0" || exit 99; '"$s" "$driver" "$@" 2>&1)
+}
 check
-key_all='coder_key "$1"; printf "%s %s %s %s %s" "$KEY_NAME" "$KEY_HASH" "$KEY_BASEPORT" "$KEY_MOUNT" "$KEY_VISION_BASEPORT"'
-a="$(drv "$key_all" "$tmp/keys/My App!!")"
-b="$(drv "$key_all" "$tmp/keys/My App!!")"
-[ -n "$a" ] && [ "$a" = "$b" ] || bad "coder_key is not deterministic: '$a' vs '$b'"
-set -- $a
-case "$1" in coder-my-app-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) bad "unexpected container name '$1'" ;; esac
-if [ "${3:-0}" -lt 22000 ] || [ "${3:-0}" -ge 24000 ]; then bad "base port ${3:-} is outside 22000-23999"; fi
-[ "${4:-}" = /work/my-app ] || bad "unexpected mount '${4:-}'"
+a="$(at_home "$uhome" "$uhome/src/my app" "$key_all")"
+b="$(at_home "$uhome" "$tmp/elsewhere" "$key_all")"
+[ -n "$a" ] && [ "$a" = "$b" ] || bad "two folders got two containers: '$a' vs '$b'"
+IFS='|' read -r k_name k_hash k_port k_mount k_vport k_path <<< "$a"
+case "$k_name" in coder-home-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) bad "unexpected container name '$k_name'" ;; esac
+[ "$k_mount" = /work/home ] || bad "unexpected mount '$k_mount'"
+[ "$k_path" = "$uhome" ] || bad "the profile is '$k_path', expected '$uhome'"
+if [ "${k_port:-0}" -lt 22000 ] || [ "${k_port:-0}" -ge 24000 ]; then bad "base port $k_port is outside 22000-23999"; fi
+[ "$(( ${k_vport:-0} - 24000 ))" = "$(( ${k_port:-0} - 22000 ))" ] || bad "Vision base port $k_vport does not take the SSH base port's offset ($k_port)"
 check
-if [ "${5:-0}" -lt 24000 ] || [ "${5:-0}" -ge 26000 ]; then bad "Vision base port ${5:-} is outside 24000-25999"; fi
-[ "$(( ${5:-0} - 24000 ))" = "$(( ${3:-0} - 22000 ))" ] || bad "Vision base port ${5:-} does not take the SSH base port's offset (${3:-})"
-
-# The hash tool is not part of the answer: sha256sum and shasum agree.
+[ "$(at_home "$tmp/Users/My Name2" "$tmp" "$key_all")" != "$a" ] || bad "two users share one container"
 check
-want="$(printf '%s' "$tmp/keys/_under" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-8)"
-case "$(key_name "$tmp/keys/_under")" in *"-$want") ;; *) bad "coder_key's hash is not SHA-256 of the physical path" ;; esac
-
-check
-case "$(key_name "$tmp/keys/---")" in coder-root-*) ;; *) bad "a leaf of only dashes should be named 'root'" ;; esac
-check
-case "$(key_name "$tmp/keys/_under")" in coder-p_under-*) ;; *) bad "a leaf starting with '_' should get the 'p' prefix" ;; esac
-
-check
-ln -s "$tmp/keys/_under" "$tmp/keys/alias"
-[ "$(key_name "$tmp/keys/alias")" = "$(key_name "$tmp/keys/_under")" ] ||
-    bad "a symlinked path got a different container than the folder it points at"
-
-# Case: two folders on Linux, so two containers. Only where the filesystem can
-# hold both - a Mac's default volume folds them into one folder.
-mkdir -p "$tmp/case/App" "$tmp/case/app"
-if [ "$(ls "$tmp/case" | wc -l | tr -d ' ')" = 2 ]; then
+ln -s "$uhome" "$tmp/homelink"
+[ "$(at_home "$tmp/homelink" "$tmp" "$key_all")" = "$a" ] || bad "a symlinked HOME got a different container than the folder it points at"
+for h in / "$tmp/no-such-home" relative/home; do
     check
-    [ "$(key_name "$tmp/case/App")" != "$(key_name "$tmp/case/app")" ] ||
-        bad "App and app are two folders here but got one container"
-fi
+    out="$(at_home "$h" "$tmp" 'coder_key')" && bad "coder_key accepted HOME=$h"
+    case "$out" in *'user profile'*) ;; *) bad "HOME=$h was not explained: $out" ;; esac
+done
+check
+out="$(cd "$tmp" && env -i PATH="$BASE_PATH" "$BASH_BIN" "$driver" status 2>&1)" && bad "coder ran without HOME"
+case "$out" in *'HOME is not set'*) ;; *) bad "a missing HOME was not explained: $out" ;; esac
+
+# The start folder: the same place under /work/home, and the profile itself from anywhere else.
+ln -s "$uhome/src" "$tmp/srclink"
+sdir='coder_key; session_dir "${1:-}"; printf "%s" "$SESSION_DIR"'
+starts_in() { # folder expected what [path-argument]
+    check
+    local got; got="$(at_home "$uhome" "$1" "$sdir" ${4+"$4"})"
+    [ "$got" = "$2" ] || bad "$3: opens in '$got', expected '$2'"
+}
+starts_in "$uhome" /work/home "the profile"
+starts_in "$uhome/src/my app" "/work/home/src/my app" "a folder with a space"
+starts_in "$tmp/elsewhere" /work/home "outside the profile"
+starts_in "$tmp/Users/My Name2/x" /work/home "a profile whose name starts with this one"
+starts_in "$tmp/srclink" /work/home/src "a symlink into the profile"
+starts_in "$tmp/elsewhere" "/work/home/src/my app" "--path" "$uhome/src/my app"
+mkdir -p "$uhome/.ssh/keys"
+starts_in "$uhome/.ssh/keys" /work/home "inside a hidden folder"
+check
+out="$(at_home "$uhome" "$tmp" "$sdir" "$tmp/no-such-folder")" && bad "session_dir accepted a missing folder"
+case "$out" in *'Folder not found'*) ;; *) bad "a missing folder was not explained: $out" ;; esac
+
+# Hidden folders: only those that exist (Docker would create the rest on the host), coder's own
+# state among them, a symlinked one where its files really are.
+mkdir -p "$uhome/.config/gh" "$uhome/.config/coder" "$uhome/dot/aws"
+ln -s "$uhome/dot/aws" "$uhome/.aws"
+check
+got="$(at_home "$uhome" "$tmp" 'coder_key; hidden_dirs')"
+want='.config/coder
+.config/gh
+.ssh
+dot/aws'
+[ "$got" = "$want" ] || bad "hidden_dirs: $(echo $got)"
+hide() { env -i HOME="$uhome" PATH="$BASE_PATH" ${2:+CODER_HIDE_CREDENTIALS="$2"} "$BASH_BIN" -c 'source "$0"; DOTENV_LINES="$1"; hide_credentials' "$driver" "$1" 2>&1; }
+check; [ "$(hide '' '')" = on ] || bad "hide_credentials: set nowhere should be on"
+check; [ "$(hide 'CODER_HIDE_CREDENTIALS=OFF' on)" = off ] || bad "hide_credentials: .env should win over the session"
+check; [ "$(hide 'CODER_HIDE_CREDENTIALS=' off)" = off ] || bad "hide_credentials: an empty .env value should fall through"
+check; out="$(hide 'CODER_HIDE_CREDENTIALS=maybe' '')" && bad "hide_credentials accepted 'maybe'"
+
+# A profile without a space: coder refuses one for its state folder, because of ssh.
+whome="$tmp/Users/me"
+mkdir -p "$whome/src/my app" "$whome/.ssh" "$whome/.config/gh" "$whome/.config/coder" "$whome/dot/aws"
+ln -s "$whome/dot/aws" "$whome/.aws"
+wroot="$tmp/world-root"; mkdir -p "$wroot"; : > "$wroot/docker-compose.yml"
+
+# Whole runs of `coder`, over a docker that remembers whether the container exists.
+# D is its folder: status, ssh-port, label.*, run.argv and a log of every call.
+world() { # setup-snippet folder coder-arguments...
+    local setup="$1" d="$2"; shift 2
+    rm -rf "$tmp/D"; mkdir -p "$tmp/D"
+    (cd "$d" && env -i HOME="$whome" PATH="$BASE_PATH" D="$tmp/D" CODER_REPO="$wroot" CODER_HEALTH_TIMEOUT=0 "$BASH_BIN" -c '
+        source "$0"
+        docker() {
+            printf "%s\n" "$*" >> "$D/log"
+            case "$1" in
+                version) echo 29 ;;
+                info)    echo "Docker Desktop|" ;;
+                run)     if [ -e "$D/raced" ]; then
+                             echo running > "$D/status"
+                             echo "docker: Error response from daemon: Conflict. The container name \"/x\" is already in use by container \"abc\"." >&2; return 125
+                         fi
+                         if [ -e "$D/denied" ]; then case "$*" in *"/work/home/$(cat "$D/denied"):ro"*)
+                             echo created > "$D/status"
+                             echo "docker: Error response from daemon: error mounting \"tmpfs\" to rootfs at \"/work/home/$(cat "$D/denied")\": openat2: ${WHY:-operation not permitted}" >&2; return 125 ;;
+                         esac; fi
+                         printf "%s\n" "$@" > "$D/run.argv"; echo running > "$D/status" ;;
+                start)   echo running > "$D/status" ;;
+                rm)      rm -f "$D/status" ;;
+                port)    [ -e "$D/ssh-port" ] && echo "127.0.0.1:$(cat "$D/ssh-port")" ;;
+                ps)      case "$*" in *coder.scope*) cat "$D/ps" 2>/dev/null ;; esac; return 0 ;;
+                exec)    printf "%s\n" "$@" > "$D/exec.argv"; [ ! -e "$D/unreadable" ] ;;
+                inspect) case "$*" in
+                             *State.Status*) cat "$D/status" 2>/dev/null ;;
+                             *coder.hidden*) cat "$D/hidden" 2>/dev/null ;;
+                             *) return 1 ;;
+                         esac ;;
+            esac
+        }
+        ssh() { printf "%s\n" "$@" > "$D/ssh.argv"; }
+        ssh-keygen() { :; }
+        port_free() { case " ${BUSY:-} " in *" $1 "*) return 1 ;; esac; return 0; }
+        harness_web_url() { return 1; }
+        start_auth_watch() { WATCH_PID=; }
+        broker_connect() { :; }
+        exec() { "$@"; }
+        '"$setup"'
+        coder_main "$@"' "$driver" "$@" 2>&1)
+}
+echo 'ssh-ed25519 KEY coder' > "$whome/.ssh/id_coder.pub"
+pairs() { awk 'p { print p " " $0 } { p = ($0 ~ /^--/) ? $0 : "" }' "$tmp/D/run.argv" 2>/dev/null; }
+ran() { if [ -e "$tmp/D/log" ]; then grep -c "^$1 " "$tmp/D/log"; else echo 0; fi; }
 
 check
-out="$(env -i HOME="$tmp/fn-home" PATH="$BASE_PATH" "$BASH_BIN" -c 'source "$0"; coder_key "$1"' "$driver" "$tmp/no-such-folder" 2>&1)" &&
-    bad "coder_key accepted a missing folder"
-case "$out" in *'Project folder not found'*) ;; *) bad "a missing folder did not say 'Project folder not found': $out" ;; esac
+out="$(world '' "$whome/src/my app" start)" || bad "a first coder start failed: $out"
+for want in "--volume $whome:/work/home" '--env CODER_WORKDIR=/work/home' '--hostname coder' '--label coder.scope=home' \
+            "--label coder.path=$whome" '--label coder.hidden=.config/coder|.config/gh|.ssh|dot/aws' \
+            '--tmpfs /work/home/.ssh:ro,size=4k,mode=0555' '--tmpfs /work/home/dot/aws:ro,size=4k,mode=0555' \
+            '--tmpfs /work/home/.config/coder:ro,size=4k,mode=0555'; do
+    pairs | grep -qxF -- "$want" || bad "the first start did not pass '$want'"
+done
+pairs | grep -q -- '--tmpfs /work/home/.kube' && bad "a folder that is not on the host was hidden, which creates it there"
+[ "$(pairs | grep -c -- '^--volume .*:/work/')" = 1 ] || bad "the profile should be the only mount under /work: $(pairs | grep -- '^--volume')"
+case "$out" in *'Creating coder-home-'*'running on 127.0.0.1:'*) ;; *) bad "a first start said: $out" ;; esac
+case "$out" in *'already running'*) bad "a first start said already running" ;; esac
+
+check
+out="$(world 'echo CODER_HIDE_CREDENTIALS=off > "$D/env"; dotenv_path() { echo "$D/env"; }' "$whome" start)"
+pairs | grep -q -- '--tmpfs' && bad "CODER_HIDE_CREDENTIALS=off still hid folders"
+pairs | grep -qxF -- '--label coder.hidden=off' || bad "CODER_HIDE_CREDENTIALS=off is not recorded"
+
+up='echo running > "$D/status"; echo 23456 > "$D/ssh-port"; echo ".config/coder|.config/gh|.ssh|dot/aws" > "$D/hidden";'
+check
+out="$(world "$up" "$tmp/elsewhere" start)" || bad "coder start with one running failed: $out"
+[ "$(ran run)$(ran start)" = 00 ] || bad "coder start with one running started another: $(cat "$tmp/D/log")"
+case "$out" in *'is already running on 127.0.0.1:23456'*) ;; *) bad "coder start with one running said: $out" ;; esac
+case "$out" in *'coder clean'*) case "$out" in *hidden*) bad "an unchanged hidden list was reported: $out" ;; esac ;; esac
+
+check
+out="$(world "$up" "$whome/src/my app")" || bad "coder with one running failed: $out"
+[ "$(ran run)$(ran start)" = 00 ] || bad "coder with one running started another"
+[ "$(tail -n 1 "$tmp/D/ssh.argv")" = 'CODER_WORKDIR=/work/home/src/my\ app bash -l' ] || bad "the session opens with: $(tail -n 1 "$tmp/D/ssh.argv")"
+grep -qx 23456 "$tmp/D/ssh.argv" || bad "ssh does not use the port docker reports: $(tr '\n' ' ' < "$tmp/D/ssh.argv")"
+grep -qx 3000:localhost:3000 "$tmp/D/ssh.argv" || bad "the first session does not forward 3000"
+check
+out="$(world "$up"' BUSY="3000 5173";' "$whome")"
+grep -q 'localhost:3000\|localhost:5173' "$tmp/D/ssh.argv" && bad "a second session forwards ports that are taken"
+
+check
+out="$(world 'echo exited > "$D/status"; echo 23456 > "$D/ssh-port";' "$whome" start)"
+[ "$(ran run) $(ran start)" = '0 1' ] || bad "a stopped container was not started again: $(cat "$tmp/D/log")"
+case "$out" in *'already running'*) bad "a stopped container was called already running" ;; esac
+
+# macOS keeps Docker out of some folders (~/Library/Cookies). One it cannot open cannot be covered,
+# and needs no cover; any other failure must not leave a half-made container for the next start.
+check
+out="$(world 'echo .config/gh > "$D/denied";' "$whome" start)" || bad "a folder docker may not open failed the start: $out"
+pairs | grep -q -- '--tmpfs /work/home/.config/gh' && bad "the folder docker may not open is still covered"
+pairs | grep -qxF -- '--tmpfs /work/home/.ssh:ro,size=4k,mode=0555' || bad "one folder docker may not open uncovered the others"
+pairs | grep -qF -- 'coder.hidden=.config/coder|.config/gh|' || bad "a folder docker may not open would be reported as readable"
+check
+out="$(world 'echo .ssh > "$D/denied"; WHY="no space left on device";' "$whome" start)" && bad "a failed docker run was reported as success"
+case "$out" in *'no space left'*) ;; *) bad "a failed docker run was not explained: $out" ;; esac
+[ "$(ran run) $(ran rm)" = '1 1' ] || bad "a failed docker run was retried or left its container: $(cat "$tmp/D/log")"
+
+# Two terminals at once: the one whose docker run loses the name uses the winner's container.
+check
+out="$(world ': > "$D/raced"; echo 23999 > "$D/ssh-port";' "$whome")" || bad "losing the race to create the container failed: $out"
+grep -qx 23999 "$tmp/D/ssh.argv" 2>/dev/null || bad "after losing the race ssh does not use the winner's port"
+
+# A credential folder that appeared later, and a changed setting, are both reported.
+check
+out="$(world "$up"' echo .ssh > "$D/hidden";' "$whome" start)"
+case "$out" in *'.config/gh'*'coder clean; coder start'*) ;; *) bad "a credential folder the container still shows was not reported: $out" ;; esac
+
+# Containers from the one-per-folder version are named on the first start, and never touched.
+check
+out="$(world 'printf "coder-app-0000002a|\ncoder-web-0000002b|\n" > "$D/ps";' "$whome" start)"
+case "$out" in *'docker rm -f coder-app-0000002a coder-web-0000002b'*) ;; *) bad "old containers were not named: $out" ;; esac
+grep -qE '^(rm|stop|container) ' "$tmp/D/log" && bad "a start touched old containers"
+
+check
+world "$up" "$whome/src/my app" exec 'ls -la' >/dev/null
+grep -qxF 'CODER_WORKDIR=/work/home/src/my app' "$tmp/D/exec.argv" || bad "coder exec does not start in the current folder: $(tr '\n' ' ' < "$tmp/D/exec.argv")"
+check
+world "$up" "$whome/src/my app" pwsh Get-Location >/dev/null
+grep -qxF 'CODER_WORKDIR=/work/home/src/my app' "$tmp/D/exec.argv" || bad "coder pwsh does not start in the current folder"
+
+for o in --isolate-node-modules -IsolateNodeModules; do
+    check
+    out="$(world '' "$whome" "$o" start)" && bad "coder $o start succeeded"
+    case "$out" in *'one container'*) ;; *) bad "$o was not explained: $out" ;; esac
+    [ "$(ran run)" = 0 ] || bad "$o still created a container"
+done
+
+# The hash tool is not part of the answer: sha256sum and shasum agree. The path keeps its case,
+# because on Linux two spellings are two folders.
+check
+want="$(printf '%s' "$uhome" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-8)"
+[ "$k_hash" = "$want" ] || bad "coder_key's hash is not SHA-256 of the physical path"
+
+# A profile is often 0700, so a container user that is not the host's cannot open it: say so.
+check
+out="$(world "$up"' : > "$D/unreadable";' "$whome" start)" || bad "an unreadable profile failed the start"
+case "$out" in *'cannot open /work/home'*) ;; *) bad "an unreadable profile was not explained: $out" ;; esac
 
 # nukecoder's matcher - the same cases test.ps1 and check-macos-host.sh use.
 check
@@ -593,9 +763,9 @@ ids_run() { # docker-info uid gid
         mkdir -p "$HOME"
         docker() { case "$1" in info) printf "%s\n" "$INFO" ;; run) printf "%s\n" "$@" > "$HOME/run.argv" ;; esac; }
         id() { case "$1" in -u) echo "$U" ;; -g) echo "$G" ;; esac; }
-        KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/p
+        KEY_NAME=n KEY_SAFE=n KEY_PATH=/p KEY_HASH=h KEY_MOUNT=/work/home
         DOTENV_LINES=CODER_AGENT_HARNESS=1
-        new_container 22000 key 0 24000 26000 2> "$HOME/err"
+        new_container 22000 key 24000 26000 2> "$HOME/err"
         awk "p { print p \" \" \$0 } { p = (\$0 ~ /^--/) ? \$0 : \"\" }" "$HOME/run.argv" | grep CODER_HOST_
         cat "$HOME/err"' "$driver" 2>&1
 }
@@ -977,7 +1147,7 @@ out="$(run_link "$home" coder --version 2>&1)"
 [ "$out" = "coder $version (Linux)" ] || bad "coder --version via the link said: $out"
 check
 out="$(run_link "$home" coder --path "$tmp/no-such-folder" status 2>&1)" && bad "coder --path <missing> status succeeded"
-case "$out" in *'Project folder not found'*) ;; *) bad "the coder link did not reach the driver: $out" ;; esac
+case "$out" in *'Folder not found'*) ;; *) bad "the coder link did not reach the driver: $out" ;; esac
 check
 out="$(run_link "$home" killcoder --hosts 2>&1)" && bad "killcoder --hosts without --remove succeeded"
 case "$out" in *'goes with --remove'*) ;; *) bad "the killcoder link did not dispatch to killcoder: $out" ;; esac

@@ -1,5 +1,5 @@
 #!/bin/bash
-# coder - the macOS host side. One container per project folder, reached over
+# coder - the macOS host side. One container per user, reached over
 # SSH. Invoked as `coder`, `killcoder` or `nukecoder`: install-macos.sh links
 # all three names to this one file, and the name decides which command runs.
 #
@@ -26,7 +26,7 @@
 # keeps progress out of $(...) captures inside this file.
 set -euo pipefail
 
-CODER_VERSION='0.3.0'
+CODER_VERSION='0.4.0'
 PROG="$(basename "$0")"
 
 # ------------------------------------------------------------- the contract --
@@ -119,7 +119,25 @@ HARNESS_MOUNT='cdh:/home/coder/.config/cdh'
 COMMANDS=('' ssh start up stop restart pull rebuild status list exec pwsh
           logs forward url vision browser broker doctor clean)
 
+# posh-codeWrapper.psm1: $script:HomeMount. Where the user's profile folder is in the
+# container: beside the container's own ~ (/home/coder), never over it, because the
+# entrypoint rewrites ~/.ssh and ~/.gitconfig there at every boot.
+HOME_MOUNT='/work/home'
+
+# posh-codeWrapper.psm1: $script:HiddenDirs. Credential folders of the profile that the
+# container sees empty, unless CODER_HIDE_CREDENTIALS=off. The second list is this
+# system's own; coder's state folder joins them in hidden_dirs.
+HIDDEN_DIRS=(.ssh .aws .azure .gnupg .kube .docker .powerapps-cli .config/gh .config/gcloud)
+HIDDEN_DIRS_OS=(
+    Library/Keychains Library/Cookies Library/Safari
+    'Library/Application Support/Google/Chrome'
+    'Library/Application Support/Chromium'
+    'Library/Application Support/Microsoft Edge'
+    'Library/Application Support/Firefox'
+)
+
 # ---------------------------------------------------------------- paths --
+if [ -z "${HOME:-}" ]; then echo "$PROG: HOME is not set, so there is no user profile to mount." >&2; exit 1; fi
 # posh-codeWrapper.psm1: $script:StateDir, which is %LOCALAPPDATA%\Coder there.
 #
 # NOT ~/Library/Application Support, although that is the macOS convention,
@@ -542,37 +560,96 @@ show_env_drift() { # container name
 }
 
 # ---------------------------------------------------------------- identity --
-# posh-codeWrapper.psm1: Get-CoderKey. Sets KEY_PATH, KEY_HASH, KEY_SAFE,
-# KEY_NAME, KEY_MOUNT, KEY_BASEPORT and KEY_VISION_BASEPORT. The hash is SHA256
-# of the lowercased path, 8 hex characters; the name is a Docker-safe leaf plus
-# that hash, so two folders both called 'app' get distinct containers.
-#
-# One deliberate difference: the PHYSICAL path (cd -P). On a Mac /tmp is
-# /private/tmp and /var is /private/var, so the logical path would give one
-# folder two containers depending on how you walked into it.
-coder_key() { # [path]
-    local p="${1:-$PWD}" full h8 safe
-    [ -e "$p" ] || die "Project folder not found: $p"
-    [ -d "$p" ] || die "Not a folder: $p"
-    full="$(cd -P "$p" && pwd)" || die "Project folder not found: $p"
-
+# posh-codeWrapper.psm1: Get-CoderKey. Sets KEY_PATH, KEY_HASH, KEY_SAFE, KEY_NAME, KEY_MOUNT
+# and the base ports. The key is the user's profile folder, never the current one: one
+# container serves every folder, and session_dir says where in it a session opens.
+# The hash is SHA256 of the lowercased path, 8 hex characters, so two users of one Docker
+# daemon get a container each. The PHYSICAL path (cd -P), so a symlinked HOME is the same one.
+coder_key() {
+    local full h8
+    case "$HOME" in /*) ;; *) die "the user profile (HOME) is not an absolute path: $HOME" ;; esac
+    full="$(cd -P "$HOME" 2>/dev/null && pwd)" || die "the user profile (HOME) is not a folder: $HOME"
+    case "$full" in
+        /)   die 'the user profile (HOME) is /, and coder does not mount a whole disk. Set HOME to your own folder.' ;;
+        *:*) die "the user profile (HOME) has a colon in its path, which docker cannot mount: $full" ;;
+    esac
     h8="$(printf '%s' "$full" | LC_ALL=C tr '[:upper:]' '[:lower:]' | shasum -a 256 | cut -c1-8)"
-
-    # Docker requires [a-zA-Z0-9][a-zA-Z0-9_.-]*. Same order as the psm1:
-    # replace, trim dashes and dots, lowercase, cut to 32.
-    safe="$(basename "$full" | LC_ALL=C sed -e 's/[^a-zA-Z0-9_.-]/-/g' -e 's/^[-.]*//' -e 's/[-.]*$//' |
-            LC_ALL=C tr '[:upper:]' '[:lower:]' | cut -c1-32)"
-    if [ -z "$safe" ]; then safe='root'; fi
-    case "$safe" in [a-z0-9]*) ;; *) safe="p$safe" ;; esac
-
     KEY_PATH="$full"
     KEY_HASH="$h8"
-    KEY_SAFE="$safe"
-    KEY_NAME="coder-$safe-$h8"
-    KEY_MOUNT="/work/$safe"
+    KEY_SAFE='coder'
+    KEY_NAME="coder-home-$h8"
+    KEY_MOUNT="$HOME_MOUNT"
     KEY_BASEPORT=$(( PORT_BASE + (16#$h8 % PORT_SPAN) ))
     KEY_VISION_BASEPORT=$(( VISION_PORT_BASE + (16#$h8 % VISION_PORT_SPAN) ))
     KEY_HARNESS_BASEPORT=$(( HARNESS_PORT_BASE + (16#$h8 % HARNESS_PORT_SPAN) ))
+}
+
+# posh-codeWrapper.psm1: Get-CoderSessionDir. Sets SESSION_DIR, the container's path of a host
+# folder: the same place under KEY_MOUNT, or KEY_MOUNT itself for a folder outside the profile
+# or inside a hidden one. '' is the current folder, and the profile when that no longer exists.
+# /bin/pwd and not the builtin: it reports the case the disk has, whatever was typed.
+session_dir() { # [path]
+    local p="${1:-$PWD}" full rest d
+    if [ ! -d "$p" ]; then
+        [ -z "${1:-}" ] || die "Folder not found: $p"
+        p="$KEY_PATH"
+    fi
+    full="$(cd -P "$p" && /bin/pwd -P)" || die "Folder not found: $p"
+    SESSION_DIR="$KEY_MOUNT"
+    case "$(printf '%s' "$full/" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+        "$(printf '%s' "$KEY_PATH" | LC_ALL=C tr '[:upper:]' '[:lower:]')"/*) ;;
+        *) return 0 ;;
+    esac
+    rest="${full:${#KEY_PATH}}"
+    while IFS= read -r d; do
+        case "$rest/" in "/$d"/*) [ -z "$d" ] || return 0 ;; esac
+    done <<< "$(hidden_dirs)"
+    SESSION_DIR="$KEY_MOUNT$rest"
+}
+
+# posh-codeWrapper.psm1: Get-CoderHiddenDir. The folders to hide, relative to the profile, one
+# per line. Only those that exist: docker creates a missing mount point, and here that would be
+# on the host. A symlinked one is hidden where its files are. Coder's own state folder is among
+# them for its .env, which holds the LLM keys, and the browser broker's master token.
+hidden_dirs() {
+    local d full
+    for d in "${HIDDEN_DIRS[@]}" "${HIDDEN_DIRS_OS[@]}" "$STATE_DIR"; do
+        case "$d" in /*) ;; *) d="$KEY_PATH/$d" ;; esac
+        [ -d "$d" ] || continue
+        full="$(cd -P "$d" 2>/dev/null && pwd)" || full="$d"
+        case "$full" in "$KEY_PATH"/*) printf '%s\n' "${full#"$KEY_PATH"/}" ;; esac
+    done | LC_ALL=C sort -u
+}
+
+# posh-codeWrapper.psm1: Get-CoderHideCredentials. on or off; the .env, then the session, then on.
+hide_credentials() {
+    local v
+    v="$(kv_get CODER_HIDE_CREDENTIALS "${DOTENV_LINES:-}")" || v=''
+    if [ -z "$v" ]; then v="${CODER_HIDE_CREDENTIALS-}"; fi
+    v="$(printf '%s' "${v:-on}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    case "$v" in
+        on|off) printf '%s\n' "$v" ;;
+        *) die "CODER_HIDE_CREDENTIALS must be on or off (got '$v')" ;;
+    esac
+}
+
+# posh-codeWrapper.psm1: Show-CoderHiddenDrift. What a container hides is fixed when it is
+# created, so a credential folder that appeared since, or a changed setting, is said out loud.
+show_hidden_drift() { # name
+    local have want d new=''
+    have="$(docker inspect --format '{{index .Config.Labels "coder.hidden"}}' "$1" 2>/dev/null)" || return 0
+    want="$(hide_credentials)" || exit 1
+    if [ "$want" = off ]; then
+        [ "$have" != off ] || return 0
+        note yellow "$1 still hides your credential folders, as it was created with CODER_HIDE_CREDENTIALS=on."
+    else
+        while IFS= read -r d; do
+            case "|$have|" in *"|$d|"*) ;; *) new="$new${new:+, }$d" ;; esac
+        done <<< "$(hidden_dirs)"
+        [ -n "$new" ] || return 0
+        warn "agents in $1 can read these credential folders, which it was created without hiding: $new"
+    fi
+    note darkgray '  To apply this: coder clean; coder start'
 }
 
 # posh-codeWrapper.psm1: Test-CoderPortFree, which binds a TcpListener. bash
@@ -964,8 +1041,12 @@ ssh_args() { # port [notty]
     SSH_ARGS=(-p "$1" -i "$SSH_KEY"
               -o StrictHostKeyChecking=accept-new
               -o "UserKnownHostsFile=$KNOWN_HOSTS"
-              -o ServerAliveInterval=30
-              -L 3000:localhost:3000 -L 5173:localhost:5173)
+              -o ServerAliveInterval=30)
+    # Sessions share one container, so an earlier one usually holds these already.
+    local p
+    for p in 3000 5173; do
+        if port_free "$p"; then SSH_ARGS+=(-L "$p:localhost:$p"); fi
+    done
     if [ "${2:-}" != notty ]; then SSH_ARGS+=(-t); fi
     SSH_ARGS+=(coder@127.0.0.1)
 }
@@ -980,6 +1061,26 @@ container_status() { # name
     local s
     s="$(docker inspect --format '{{.State.Status}}' "$1" 2>/dev/null)" || { printf 'absent\n'; return 0; }
     printf '%s\n' "$s"
+}
+
+# posh-codeWrapper.psm1: Get-CoderContainerSshPort. The port docker published, which is the
+# truth; the state file is only a record of it. Nothing unless the container is running.
+container_ssh_port() { # name
+    docker port "$1" 22/tcp 2>/dev/null | sed -n 's/^127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' | head -n 1 || true
+}
+
+# posh-codeWrapper.psm1: Show-CoderOldContainer. Containers from the one-per-folder version.
+# Nothing reaches them any more, but one may hold work, so they are named and never removed.
+show_old_containers() {
+    local rows n scope old=''
+    rows="$(docker ps -a --filter 'label=coder.managed=1' --format '{{.Names}}|{{.Label "coder.scope"}}' 2>/dev/null)" || return 0
+    while IFS='|' read -r n scope; do
+        if [ -n "$n" ] && [ "$scope" != home ]; then old="$old $n"; fi
+    done <<< "$rows"
+    [ -n "$old" ] || return 0
+    note yellow 'coder now uses one container for all your folders. These older ones are no longer used:'
+    note yellow "   $old"
+    note darkgray "  When you need nothing inside them any more: docker rm -f$old"
 }
 
 # posh-codeWrapper.psm1: Test-CoderImageHarness. Called only before a container
@@ -1055,25 +1156,28 @@ show_image_info() { # reference
 # left alone on purpose: Docker Desktop's "Mounts denied" for a project outside
 # its shared folders (/Users, /Volumes, /private, /tmp by default) is the most
 # useful thing it can say, and it says it there.
-new_container() { # port public-key isolate(0|1) vision-port harness-port
-    local shots="$HOME/coder-screenshots" v e level
+#
+# Sets CONTAINER_RACED=1 and returns when another terminal created the container first.
+new_container() { # port public-key vision-port harness-port
+    local shots="$HOME/coder-screenshots" v e level hidden err t dirs denied
     if [ ! -d "$shots" ]; then mkdir -p "$shots"; fi
     local a=(run --detach
              --name "$KEY_NAME" --hostname "$KEY_SAFE"
              --label coder.managed=1
              --label "coder.path=$KEY_PATH"
              --label "coder.hash=$KEY_HASH"
-             --label "coder.vision.port=$4"
-             --label "coder.harness.port=$5"
+             --label coder.scope=home
+             --label "coder.vision.port=$3"
+             --label "coder.harness.port=$4"
              --publish "127.0.0.1:$1:22"
-             --publish "127.0.0.1:$4:9999"
-             --publish "127.0.0.1:$5:3080"
+             --publish "127.0.0.1:$3:9999"
+             --publish "127.0.0.1:$4:3080"
              --volume "$KEY_PATH:$KEY_MOUNT"
              --volume "$shots:/screenshots"
              --env "CODER_AUTHORIZED_KEYS=$2"
              --env "CODER_WORKDIR=$KEY_MOUNT"
-             --env "VISION_PUBLIC_PORT=$4"
-             --env "HARNESS_PUBLIC_PORT=$5"
+             --env "VISION_PUBLIC_PORT=$3"
+             --env "HARNESS_PUBLIC_PORT=$4"
              --shm-size 1g
              --init
              --stop-timeout 30
@@ -1097,10 +1201,45 @@ new_container() { # port public-key isolate(0|1) vision-port harness-port
         if [ -n "$e" ]; then a+=(--env "$e"); fi
     done <<< "$(container_env)"
 
-    if [ "$3" = 1 ]; then a+=(--volume "$KEY_NAME-nodemodules:$KEY_MOUNT/node_modules"); fi
-    a+=("$IMAGE")
+    # An empty read-only folder over each credential folder. The host's copy is untouched.
+    hidden="$(hide_credentials)" || exit 1
+    dirs=''
+    if [ "$hidden" = on ]; then
+        dirs="$(hidden_dirs)"
+        hidden="$(printf '%s' "$dirs" | tr '\n' '|')"
+    fi
+    a+=(--label "coder.hidden=$hidden")
 
-    docker "${a[@]}" >/dev/null || die "docker run failed ($?)"
+    # Again for each folder the system keeps docker itself out of, as macOS does for
+    # ~/Library/Cookies: docker cannot cover one it cannot open, and for the same reason the
+    # container cannot read it. A failed run leaves its container behind, so that goes first.
+    CONTAINER_RACED=0
+    denied=''
+    while :; do
+        t=()
+        while IFS= read -r v; do
+            case "|$denied|" in *"|$v|"*) continue ;; esac
+            if [ -n "$v" ]; then t+=(--tmpfs "$KEY_MOUNT/$v:ro,size=4k,mode=0555"); fi
+        done <<< "$dirs"
+        if err="$(docker "${a[@]}" ${t[@]+"${t[@]}"} "$IMAGE" 2>&1 >/dev/null)"; then
+            [ -z "$err" ] || printf '%s\n' "$err" >&2
+            return 0
+        fi
+        case "$err" in *'is already in use by container'*) CONTAINER_RACED=1; return 0 ;; esac
+        docker rm "$KEY_NAME" >/dev/null 2>&1 || true
+        e=''
+        case "$err" in *'operation not permitted'*|*'permission denied'*)
+            while IFS= read -r v; do
+                case "|$denied|" in *"|$v|"*) continue ;; esac
+                case "$err" in *"to rootfs at \"$KEY_MOUNT/$v\""*) e="$v" ;; esac
+            done <<< "$dirs" ;;
+        esac
+        if [ -z "$e" ]; then
+            printf '%s\n' "$err" >&2
+            die 'docker run failed'
+        fi
+        denied="$denied|$e"
+    done
 }
 
 # posh-codeWrapper.psm1: Wait-CoderHealthy, whose comment holds the measurement
@@ -1566,10 +1705,10 @@ show_nuke_warning() { # containers volumes images had-hosts(0|1)
     note darkgray '    the npm and NuGet caches, and the containers SSH host key'
     echo >&2
     note green '  UNTOUCHED:'
-    note darkgray '    your project folders - they are bind mounts, not volumes'
+    note darkgray '    your files - the profile is a bind mount, not a volume'
     note darkgray '    your ~/.ssh, including known_hosts and the id_coder key pair'
-    note darkgray "    ~/.coder - each agent CLI's settings, sign-in and sessions, and each project's Vision data in ~/.coder/vision; delete it by hand to reset them"
-    note darkgray '    state.tsv, so each folder comes back on the port it had'
+    note darkgray "    ~/.coder - each agent CLI's settings, sign-in and sessions, and the Vision data in ~/.coder/vision; delete it by hand to reset them"
+    note darkgray '    state.tsv, so the container comes back on the ports it had'
     note darkgray '    every Docker container, image and volume this tool does not own'
     echo >&2
     note darkgray '  Afterwards: coder, which pulls the image again, and sign in again.'
@@ -1707,9 +1846,9 @@ LOGO
 
 # The getting-started roster, label|text.
 SPLASH_COMMANDS=(
-    "coder|start this folder's container and open a shell in it"
+    "coder|open a shell in your container, in this folder; starts it if needed"
     'coder pull|pull the published image every container starts from'
-    'coder list|every managed container, with its port, Vision URL and project folder'
+    'coder list|every managed container, with its port, Vision URL and mounted folder'
     'killcoder|stop every managed container, leaving them on disk'
     'killcoder --remove|stop and delete them; the shared volumes survive'
     'nukecoder|delete the volumes and image too - warns, then asks y/n'
@@ -1750,17 +1889,22 @@ usage_coder() {
 
   coder [options] [command] [args]
 
+  One container serves all your folders. It mounts your profile folder at
+  $HOME_MOUNT, and a session opens in the folder you ran coder in, or in the
+  profile when that folder is outside it. Credential folders such as ~/.ssh are
+  hidden from the container (CODER_HIDE_CREDENTIALS=off in the settings shows them).
+
   Commands (default: ssh):
-    ssh                open a shell in this folder's container, starting it if needed
+    ssh                open a shell in your container, starting it if needed
     start | up         start the container without attaching
-    stop | restart     stop or restart it without attaching
-    status | list      this folder's container / every managed container
-    exec '<cmd>'       run one command in a login shell
+    stop | restart     stop or restart it; this ends every open session
+    status | list      your container / every managed container
+    exec '<cmd>'       run one command in a login shell, in this folder
     pwsh ['<cmd>']     open PowerShell in the container, or run one command in it
     logs               tail the container logs
     forward <port>     add a port forward from another terminal
     url                reprint the last auth URL
-    vision             open this folder's Vision in the host browser
+    vision             open Vision in the host browser
     browser [url]      open the Harness, or url, in the Edge window agents drive
     broker [verb]      that window's broker: status, start, stop, rotate,
                        autostart on|off
@@ -1768,15 +1912,14 @@ usage_coder() {
     pull [--tag T]     fetch the published image, or tag T of it; coder pulls
                        it on first start anyway
     rebuild            the old name of pull - images are built by Coder-Build
-    clean              remove this folder's container (shared volumes and Vision data stay)
+    clean              remove your container; ends every open session (Vision data
+                       and shared volumes stay)
 
   Options:
-    --path DIR                project folder to key off (default: current folder)
-    --isolate-node-modules    keep node_modules in a container-local volume;
-                              much faster than a macOS bind mount
+    --path DIR                folder to open in (default: the current folder)
     -h, --help                this text        --version    print the version
 
-  PowerShell spellings work too: -Path, -IsolateNodeModules, -Remove, -WhatIf.
+  PowerShell spellings work too: -Path, -Remove, -WhatIf.
   exec and pwsh take everything after them verbatim.
 
   Settings: $STATE_DIR/.env when installed, a checkout's own .env inside one.
@@ -1786,7 +1929,7 @@ usage_coder() {
 EOF
     printf '  %s' "$(_paint 1 cyan 'FIRST TIME HERE? Run ')"
     printf '%s' "$(_paint 1 onred ' coder pull ')"
-    printf '%s\n\n' "$(_paint 1 cyan ' to fetch the image, then coder in your project folder, enjoy!')"
+    printf '%s\n\n' "$(_paint 1 cyan ' to fetch the image, then coder in any folder, enjoy!')"
 }
 
 usage_killcoder() {
@@ -1812,7 +1955,7 @@ nukecoder [--dry-run] [--force] [--timeout N] [--passthru]
 Removes everything coder owns - containers, named volumes, images and host
 keys - after printing the list and asking. There is no undo: the volumes hold
 pac/pa sign-ins and the npm/NuGet caches. The agent settings and sessions
-in ~/.coder, and each project's Vision data in ~/.coder/vision, are left alone.
+in ~/.coder, and the Vision data in ~/.coder/vision, are left alone.
 
   --dry-run     print the list and what would be removed, then stop (-WhatIf)
   --force       skip the confirmation (needed without a terminal)
@@ -1825,8 +1968,10 @@ EOF
 # posh-codeWrapper.psm1: Invoke-Coder. Options are read before the command and,
 # for every command except exec and pwsh, after it too. Those two
 # take the rest verbatim, which is what lets `coder exec ls -la` through.
+ISOLATE_GONE='--isolate-node-modules is gone: it tied a volume to one project when the container was created, and now one container serves every folder.'
+
 coder_main() {
-    local cmd path="$PWD" isolate=0 o v port vport hport pub status rc u
+    local cmd path='' o v port vport hport pub status rc u i
     local rest=()
 
     # Leading options, then the command.
@@ -1840,7 +1985,7 @@ coder_main() {
                     version) printf 'coder %s (macOS)\n' "$CODER_VERSION"; return 0 ;;
                     path)
                         case "$1" in *=*) path="${1#*=}" ;; *) [ $# -ge 2 ] || die "$1 needs a value"; path="$2"; shift ;; esac ;;
-                    isolatenodemodules) isolate=1 ;;
+                    isolatenodemodules) die "$ISOLATE_GONE" ;;
                     *) die "unknown option '$1' (see coder --help)" ;;
                 esac ;;
             *) break ;;
@@ -1867,7 +2012,7 @@ coder_main() {
                         case "$o" in
                             path)
                                 case "$1" in *=*) path="${1#*=}" ;; *) [ $# -ge 2 ] || die "$1 needs a value"; path="$2"; shift ;; esac ;;
-                            isolatenodemodules) isolate=1 ;;
+                            isolatenodemodules) die "$ISOLATE_GONE" ;;
                             *) die "unknown option '$1' for coder $cmd (see coder --help)" ;;
                         esac ;;
                     *) rest+=("$1") ;;
@@ -1882,40 +2027,59 @@ coder_main() {
     fi
     if [ "$cmd" = pull ]; then coder_pull "$@"; return 0; fi
 
-    coder_key "$path"
+    coder_key
+    session_dir "$path"
 
     case "$cmd" in
         ''|ssh|start|up)
             assert_ssh
             assert_docker
-            port="$(resolve_port)"
             pub="$(coder_public_key)"
+            # Before anything is created: the folder must exist to be hidden.
+            ensure_state_dir
 
             # Read once and hand it down: new_container turns it into --env,
             # and the drift check compares against the same values.
             load_dotenv
 
             status="$(container_status "$KEY_NAME")"
-            vport='' hport=''
+            port='' vport='' hport='' CONTAINER_RACED=0
             case "$status" in
                 running) ;;
                 paused)  docker unpause "$KEY_NAME" >/dev/null || die "docker unpause failed ($?)" ;;
                 absent)  ensure_image
                          check_image_harness
+                         port="$(resolve_port)"
                          vport="$(resolve_port vision)"
                          hport="$(resolve_port harness)"
                          note cyan "Creating $KEY_NAME on port $port ..."
                          # Before the container exists: it keeps the
                          # environment it was born with.
                          show_provider_gap "$(container_env)"
-                         new_container "$port" "$pub" "$isolate" "$vport" "$hport" ;;
+                         new_container "$port" "$pub" "$vport" "$hport"
+                         if [ "$CONTAINER_RACED" = 1 ]; then
+                             note darkgray '  another terminal just created it; using that one'
+                             status=raced port=''
+                         else
+                             show_old_containers
+                         fi ;;
                 *)       docker start "$KEY_NAME" >/dev/null || die "docker start failed ($?) - docker's own message is above" ;;
             esac
-            # A container just created is correct by construction.
+            # A container just created is correct by construction. For any other,
+            # docker knows the port; one that lost the race may still be starting.
             if [ "$status" != absent ]; then
+                for ((i = 0; i < 50; i++)); do
+                    port="$(container_ssh_port "$KEY_NAME")"
+                    if [ -n "$port" ] || [ "$status" != raced ]; then break; fi
+                    sleep 0.2
+                done
+                if [ -z "$port" ]; then port="$(resolve_port)"; fi
                 show_env_drift "$KEY_NAME"
-                vport="$(vision_port)"
-                hport="$(harness_port)"
+                show_hidden_drift "$KEY_NAME"
+                vport="$(container_vision_port "$KEY_NAME")"
+                hport="$(container_harness_port "$KEY_NAME")"
+                if [ -z "$vport" ]; then vport="$(vision_port)"; fi
+                if [ -z "$hport" ]; then hport="$(harness_port)"; fi
             fi
 
             state_put "$KEY_HASH" "$port" "$KEY_NAME" "$KEY_MOUNT" "$KEY_PATH" "$vport" "$hport"
@@ -1927,7 +2091,8 @@ coder_main() {
 
             if [ "$cmd" = start ] || [ "$cmd" = up ]; then
                 printf '%s\n' "$WATCH_PID" > "$(auth_watch_pidfile "$KEY_NAME")"
-                note green "$KEY_NAME running on 127.0.0.1:$port -> $KEY_MOUNT"
+                if [ "$status" = running ]; then v='is already running'; else v='running'; fi
+                note green "$KEY_NAME $v on 127.0.0.1:$port, your profile at $KEY_MOUNT"
                 show_vision_url "$vport"
                 show_harness_url "$hport"
                 return 0
@@ -1938,15 +2103,15 @@ coder_main() {
             show_harness_url "$hport"
             ssh_args "$port"
             rc=0
-            ssh "${SSH_ARGS[@]}" 'bash -l' || rc=$?
+            ssh "${SSH_ARGS[@]}" "CODER_WORKDIR=$(printf '%q' "$SESSION_DIR") bash -l" || rc=$?
             return "$rc" ;;
 
         forward)
             assert_ssh
             if [ "${#rest[@]}" -eq 0 ]; then die 'usage: coder forward <port>'; fi
             case "${rest[0]}" in ''|*[!0-9]*) die 'usage: coder forward <port>' ;; esac
-            port="$(state_get "$KEY_HASH" | cut -f2)" ||
-                die "No coder container registered for $KEY_PATH. Run 'coder start' first."
+            port="$(container_ssh_port "$KEY_NAME")"
+            [ -n "$port" ] || die "The coder container is not running. Run 'coder start' first."
             note cyan "Forwarding localhost:${rest[0]} -> container:${rest[0]} (Ctrl+C to stop)"
             exec ssh -p "$port" -i "$SSH_KEY" -N \
                 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" \
@@ -1958,7 +2123,7 @@ coder_main() {
         vision)
             case "$(container_status "$KEY_NAME")" in
                 running) ;;
-                absent)  die "No coder container registered for $KEY_PATH. Run 'coder start' first." ;;
+                absent)  die "There is no coder container yet. Run 'coder start' first." ;;
                 *)       die 'Start the container first: coder start' ;;
             esac
             vport="$(vision_port)"
@@ -1969,7 +2134,7 @@ coder_main() {
         browser)
             case "$(container_status "$KEY_NAME")" in
                 running) ;;
-                absent)  die "No coder container registered for $KEY_PATH. Run 'coder start' first." ;;
+                absent)  die "There is no coder container yet. Run 'coder start' first." ;;
                 *)       die 'Start the container first: coder start' ;;
             esac
             load_dotenv
@@ -1979,11 +2144,13 @@ coder_main() {
             load_dotenv
             broker_command ${rest[@]+"${rest[@]}"} ;;
 
+        # The image's login profile changes to CODER_WORKDIR whatever -w says, so
+        # the variable is what puts the command in the current folder.
         exec)
             exec_flags
             v=''
             if [ "${#rest[@]}" -gt 0 ]; then v="${rest[*]}"; fi
-            exec docker exec "${EXEC_FLAGS[@]}" -u coder -w "$KEY_MOUNT" "$KEY_NAME" bash -lc "$v" ;;
+            exec docker exec "${EXEC_FLAGS[@]}" -u coder -w "$KEY_MOUNT" --env "CODER_WORKDIR=$SESSION_DIR" "$KEY_NAME" bash -lc "$v" ;;
 
         # pwsh goes through the container's `bash -lc` like exec, but its
         # arguments are NOT shell code, so they are %q-quoted here.
@@ -1998,11 +2165,11 @@ coder_main() {
             else
                 v='pwsh -NoLogo'
             fi
-            exec docker exec "${EXEC_FLAGS[@]}" -u coder -w "$KEY_MOUNT" "$KEY_NAME" bash -lc "$v" ;;
+            exec docker exec "${EXEC_FLAGS[@]}" -u coder -w "$KEY_MOUNT" --env "CODER_WORKDIR=$SESSION_DIR" "$KEY_NAME" bash -lc "$v" ;;
 
         doctor)
             exec_flags
-            exec docker exec "${EXEC_FLAGS[@]}" -u coder "$KEY_NAME" bash -lc coder-doctor ;;
+            exec docker exec "${EXEC_FLAGS[@]}" -u coder --env "CODER_WORKDIR=$SESSION_DIR" "$KEY_NAME" bash -lc coder-doctor ;;
 
         stop)
             docker stop "$KEY_NAME" >/dev/null || die "docker stop failed ($?)"
@@ -2022,8 +2189,8 @@ coder_main() {
             hport="$(harness_port)"
             if [ "$status" = running ] && [ -n "$hport" ] && u="$(harness_web_url "$KEY_NAME" 1)"; then hport="$u"
             elif [ -n "$hport" ]; then hport="http://127.0.0.1:$hport"; fi
-            printf 'Path       %s\nContainer  %s\nStatus     %s\nMount      %s\nVision     %s\nHarness    %s\n' \
-                "$KEY_PATH" "$KEY_NAME" "$status" "$KEY_MOUNT" "${vport:+http://localhost:}${vport:--}" "${hport:--}"
+            printf 'Profile    %s\nFolder     %s\nContainer  %s\nStatus     %s\nMount      %s\nVision     %s\nHarness    %s\n' \
+                "$KEY_PATH" "$SESSION_DIR" "$KEY_NAME" "$status" "$KEY_MOUNT" "${vport:+http://localhost:}${vport:--}" "${hport:--}"
             if [ -z "$vport" ] && [ "$status" != absent ]; then show_vision_url ''; fi ;;
 
         list)
@@ -2051,7 +2218,7 @@ $n$tab$st$tab$sp$tab$vport$tab$hport$tab$pa"
             printf '%s\n' "$table" | column -t -s "$tab"
             if [ -n "$old" ]; then
                 warn "no Vision port on$old: created before Vision was published."
-                note darkgray '  A container keeps the ports it was created with. To recreate one, from its folder: coder clean; coder start'
+                note darkgray "  They are from an older coder and no longer used. When you need nothing inside them: docker rm -f$old"
             fi ;;
 
         clean)

@@ -1,6 +1,9 @@
 ﻿Set-StrictMode -Version Latest
 
-$script:HomeDir   = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+# The user's profile folder, which the container mounts. USERPROFILE is what Windows sets;
+# the .NET lookup answers when a service or a stripped environment has lost it.
+$script:HomeDir   = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath('UserProfile') }
+if (-not $script:HomeDir) { $script:HomeDir = $HOME }
 $script:LocalApp  = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $script:HomeDir '.local' }
 $script:Manifest  = Join-Path $PSScriptRoot 'posh-codeWrapper.psd1'
 $script:StateDir  = Join-Path $script:LocalApp 'Coder'
@@ -23,6 +26,22 @@ $script:VisionPortBase = 24000
 $script:VisionPortSpan = 2000
 $script:HarnessPortBase = 26000
 $script:HarnessPortSpan = 2000
+# Where the profile is in the container: beside the container's own ~ (/home/coder), never over
+# it, because the entrypoint rewrites ~/.ssh and ~/.gitconfig there at every boot.
+$script:HomeMount = '/work/home'
+# Credential folders of the profile that the container sees empty, unless
+# CODER_HIDE_CREDENTIALS=off. The second list is this system's own; coder's state folder joins
+# them in Get-CoderHiddenDir.
+$script:HiddenDirs = @('.ssh','.aws','.azure','.gnupg','.kube','.docker','.powerapps-cli','.config/gh','.config/gcloud')
+$script:HiddenDirsOs = @(
+    'AppData/Roaming/GitHub CLI', 'AppData/Roaming/gcloud', 'AppData/Roaming/gnupg'
+    'AppData/Local/Microsoft/PowerAppsCli', 'AppData/Local/.IdentityService'
+    'AppData/Roaming/Microsoft/Credentials', 'AppData/Local/Microsoft/Credentials'
+    'AppData/Roaming/Microsoft/Vault', 'AppData/Local/Microsoft/Vault'
+    'AppData/Roaming/Microsoft/Protect', 'AppData/Roaming/Microsoft/Crypto'
+    'AppData/Local/Google/Chrome/User Data', 'AppData/Local/Chromium/User Data'
+    'AppData/Local/Microsoft/Edge/User Data', 'AppData/Roaming/Mozilla'
+)
 
 function Resolve-CoderBinary {
     param([string[]]$Candidates, [string[]]$ProbeArgs)
@@ -170,7 +189,7 @@ $script:AgentMounts = [ordered]@{
 
 # Vision's data dir, in the AgentMounts spelling: <folder under $script:AgentHome>:path. Not an
 # AgentMounts entry, which carries a harness level; every container gets this one. The host
-# side is <folder>/<container name>, one folder per project, and docker-compose.yml mounts
+# side is <folder>/<container name>, one folder per container, and docker-compose.yml mounts
 # <folder>/coder. dep/linux/bin/coder and dep/macos/bin/coder keep the same value as VISION_MOUNT.
 $script:VisionMount = 'vision:/data/vision'
 
@@ -444,7 +463,7 @@ function Get-CoderAgentMount {
 function Get-CoderVisionMount {
     <#
     .SYNOPSIS
-        The host:container bind mount of one project's Vision data.
+        The host:container bind mount of the container's Vision data.
     #>
     param($Key, [string]$AgentHome = $script:AgentHome)
 
@@ -455,7 +474,7 @@ function Get-CoderVisionMount {
 function Get-CoderHarnessMount {
     <#
     .SYNOPSIS
-        The host:container bind mount of cdh's settings, shared by every project.
+        The host:container bind mount of cdh's settings.
     #>
     param([string]$AgentHome = $script:AgentHome)
 
@@ -653,53 +672,169 @@ function Show-CoderEnvDrift {
 }
 
 # ---------------------------------------------------------------- identity --
+function Resolve-CoderRealPath {
+    # A folder's physical path: links and junctions followed, short names (RUNNER~1) spelled out
+    # and the letter case the disk has, whatever was typed. The container's view of a Windows
+    # folder is case-sensitive, so a session folder has to be spelled as it really is.
+    param([string]$Path, [int]$Depth = 0)
+    $root = [IO.Path]::GetPathRoot($Path)
+    $at   = $root
+    foreach ($part in ($Path.Substring($root.Length) -split '[\\/]')) {
+        if (-not $part) { continue }
+        $next = Join-Path $at $part
+        try {
+            if ($IsWindows) { $next = @([IO.Directory]::GetFileSystemEntries($at, $part))[0] ?? $next }
+            $link = [IO.Directory]::ResolveLinkTarget($next, $true)
+            if ($link -and $Depth -lt 20) { $next = Resolve-CoderRealPath $link.FullName ($Depth + 1) }
+        } catch { Write-Verbose "cannot look into ${at}: $($_.Exception.Message)" }
+        $at = $next
+    }
+    $at
+}
+
 function Get-CoderKey {
     <#
     .SYNOPSIS
-        Derives the stable container identity for a project folder.
+        Derives the user's container identity from their profile folder.
     .DESCRIPTION
-        Returns the container name, mount point, hash and base port for a path.
-        The hash is SHA256 of the lowercased full path, truncated to 8 hex
-        characters; the name is that hash plus a Docker-safe form of the leaf
-        folder name. Pure - it touches no state and starts nothing.
-    .PARAMETER Path
-        Project folder. Defaults to the current directory.
+        One container serves every folder, so the key is the user's profile and never the current
+        folder; Get-CoderSessionDir says where in the container a session opens. Returns the
+        container name, mount point, hash and base ports. The hash is SHA256 of the lowercased
+        physical path, truncated to 8 hex characters, which keeps two users of one Docker daemon
+        apart. Pure - it touches no state and starts nothing.
+    .PARAMETER ProfilePath
+        The profile folder. Defaults to %USERPROFILE%.
     .EXAMPLE
-        Get-CoderKey -Path C:\src\myapp
+        Get-CoderKey
     #>
-    <#  Derives container name, mount point and base port from a folder path.
-        The 8-hex path hash is the collision answer: two folders both named
-        'app' under different parents get distinct names.  #>
     [CmdletBinding()]
-    param([ValidateNotNullOrEmpty()][string]$Path = $PWD.Path)
+    param([AllowEmptyString()][string]$ProfilePath = $script:HomeDir)
 
-    $resolved = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
-    if (-not $resolved) { throw "Project folder not found: $Path" }
-    if (-not (Test-Path -LiteralPath $resolved.ProviderPath -PathType Container)) {
-        throw "Not a folder: $($resolved.ProviderPath)"
+    if ([string]::IsNullOrWhiteSpace($ProfilePath)) { throw 'the user profile (USERPROFILE) is not set, so there is nothing to mount.' }
+    if ($ProfilePath -match '^[\\/]{2}') { throw "the user profile (USERPROFILE) is a network folder, which Docker Desktop cannot mount: $ProfilePath" }
+    if (-not [IO.Path]::IsPathFullyQualified($ProfilePath) -or -not (Test-Path -LiteralPath $ProfilePath -PathType Container)) {
+        throw "the user profile (USERPROFILE) is not a folder: $ProfilePath"
     }
-    $full = $resolved.ProviderPath.TrimEnd('\','/')
+    $full = (Resolve-CoderRealPath $ProfilePath).TrimEnd('\','/')
+    if ($full -match '^[\\/]{2}') { throw "the user profile (USERPROFILE) leads to a network folder, which Docker Desktop cannot mount: $full" }
+    if ($full -eq [IO.Path]::GetPathRoot("$full/").TrimEnd('\','/')) {
+        throw "the user profile (USERPROFILE) is a whole disk, and coder does not mount one: $ProfilePath"
+    }
     $sha  = [System.Security.Cryptography.SHA256]::HashData(
                 [Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant()))
     $h8   = ([System.BitConverter]::ToString($sha) -replace '-','').Substring(0,8).ToLowerInvariant()
 
-    # Docker requires [a-zA-Z0-9][a-zA-Z0-9_.-]*
-    $safe = (Split-Path $full -Leaf) -replace '[^a-zA-Z0-9_.-]','-'
-    $safe = $safe.Trim('-','.').ToLowerInvariant()
-    if ($safe.Length -gt 32) { $safe = $safe.Substring(0,32) }
-    if ([string]::IsNullOrWhiteSpace($safe)) { $safe = 'root' }
-    if ($safe -notmatch '^[a-z0-9]') { $safe = "p$safe" }
-
     [pscustomobject]@{
         Path     = $full
         Hash     = $h8
-        Safe     = $safe
-        Name     = "coder-$safe-$h8"
-        Mount    = "/work/$safe"
+        Safe     = 'coder'
+        Name     = "coder-home-$h8"
+        Mount    = $script:HomeMount
         BasePort = $script:PortBase + [int]([Convert]::ToUInt32($h8,16) % $script:PortSpan)
         VisionBasePort = $script:VisionPortBase + [int]([Convert]::ToUInt32($h8,16) % $script:VisionPortSpan)
         HarnessBasePort = $script:HarnessPortBase + [int]([Convert]::ToUInt32($h8,16) % $script:HarnessPortSpan)
     }
+}
+
+function Get-CoderProfileRelative {
+    # A physical path relative to the profile, with forward slashes: '' for the profile itself,
+    # nothing for a folder outside it. Whole segments, so C:\Users\al is not in C:\Users\alice.
+    param($Key, [string]$RealPath)
+    $full = $RealPath.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+    $base = $Key.Path + [IO.Path]::DirectorySeparatorChar
+    if (-not $full.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $rest = $full.Substring($base.Length).TrimEnd('\','/')
+    if ($IsWindows) { $rest.Replace('\','/') } else { $rest }
+}
+
+function Get-CoderSessionDir {
+    <#
+    .SYNOPSIS
+        The container's path of a host folder, which is where a session opens.
+    .DESCRIPTION
+        The same place under the profile's mount, or the mount itself for a folder outside the
+        profile, inside a hidden credential folder, or not on the file system at all (HKLM:).
+    #>
+    param($Key, [string]$Path)
+    if ($Path) {
+        $at = Resolve-Path -LiteralPath $Path -ErrorAction SilentlyContinue
+        if (-not $at -or -not (Test-Path -LiteralPath $at.ProviderPath -PathType Container)) { throw "Folder not found: $Path" }
+    } else { $at = $PWD }
+    if ($at.Provider.Name -ne 'FileSystem' -or -not (Test-Path -LiteralPath $at.ProviderPath -PathType Container)) { return $Key.Mount }
+    $rest = Get-CoderProfileRelative -Key $Key -RealPath (Resolve-CoderRealPath $at.ProviderPath)
+    if (-not $rest) { return $Key.Mount }
+    foreach ($d in Get-CoderHiddenDir -Key $Key) {
+        if ("$rest/".StartsWith("$d/", [StringComparison]::OrdinalIgnoreCase)) { return $Key.Mount }
+    }
+    "$($Key.Mount)/$rest"
+}
+
+function Get-CoderHiddenDir {
+    # The folders to hide, relative to the profile. Only those that exist: docker creates a
+    # missing mount point, and here that would be on the host. A linked one is hidden where its
+    # files are. Coder's own state folder is among them for its .env, which holds the LLM keys,
+    # and the browser broker's master token.
+    param($Key)
+    $found = foreach ($d in @($script:HiddenDirs) + @($script:HiddenDirsOs) + @($script:StateDir)) {
+        $p = if ([IO.Path]::IsPathFullyQualified($d)) { $d } else { Join-Path $Key.Path $d }
+        if (Test-Path -LiteralPath $p -PathType Container) {
+            Get-CoderProfileRelative -Key $Key -RealPath (Resolve-CoderRealPath $p)
+        }
+    }
+    $list = [string[]]@($found | Where-Object { $_ } | Select-Object -Unique)
+    [Array]::Sort($list, [StringComparer]::Ordinal)
+    $list
+}
+
+function Get-CoderHideCredential {
+    # on or off: the .env, then the session, then on.
+    param($DotEnv)
+    $v = Get-CoderSetting -DotEnv $DotEnv -Name 'CODER_HIDE_CREDENTIALS'
+    if (-not $v) { return 'on' }
+    $v = $v.ToLowerInvariant()
+    if ($v -notin 'on', 'off') { throw "CODER_HIDE_CREDENTIALS must be on or off (got '$v')" }
+    $v
+}
+
+function Show-CoderHiddenDrift {
+    # What a container hides is fixed when it is created, so a credential folder that appeared
+    # since, or a changed setting, is said out loud.
+    param($Key, $DotEnv)
+    $json = docker inspect --format '{{json .Config.Labels}}' $Key.Name 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $json) { return }
+    $label = ("$json" | ConvertFrom-Json).PSObject.Properties['coder.hidden']
+    $have  = if ($label) { "$($label.Value)" } else { '' }
+    if ((Get-CoderHideCredential -DotEnv $DotEnv) -eq 'off') {
+        if ($have -eq 'off') { return }
+        Write-Host "$($Key.Name) still hides your credential folders, as it was created with CODER_HIDE_CREDENTIALS=on." -ForegroundColor Yellow
+    } else {
+        $new = @(Get-CoderHiddenDir -Key $Key | Where-Object { ($have -split '\|') -notcontains $_ })
+        if (-not $new) { return }
+        Write-Warning "agents in $($Key.Name) can read these credential folders, which it was created without hiding: $($new -join ', ')"
+    }
+    Write-Host '  To apply this: coder clean; coder start' -ForegroundColor DarkGray
+}
+
+function Get-CoderContainerSshPort {
+    # The port docker published, which is the truth; the state file is only a record of it.
+    # Nothing unless the container is running.
+    param([string]$Name)
+    foreach ($line in @(docker port $Name 22/tcp 2>$null)) {
+        if ("$line" -match '^127\.0\.0\.1:(\d+)$') { return [int]$Matches[1] }
+    }
+}
+
+function Show-CoderOldContainer {
+    # Containers from the one-per-folder version. Nothing reaches them any more, but one may
+    # hold work, so they are named and never removed.
+    $old = @(docker ps -a --filter 'label=coder.managed=1' --format '{{.Names}}\t{{.Labels}}' 2>$null | ForEach-Object {
+        $n, $labels = "$_" -split "`t", 2
+        if ($n -and "$labels" -notmatch '(?:^|,)coder\.scope=home(?:,|$)') { $n }
+    })
+    if (-not $old) { return }
+    Write-Host 'coder now uses one container for all your folders. These older ones are no longer used:' -ForegroundColor Yellow
+    Write-Host "    $($old -join ' ')" -ForegroundColor Yellow
+    Write-Host "  When you need nothing inside them any more: docker rm -f $($old -join ' ')" -ForegroundColor DarkGray
 }
 
 function Test-CoderPortFree {
@@ -1308,7 +1443,8 @@ function Invoke-CoderPull {
 }
 
 function New-CoderContainer {
-    param($Key, [int]$Port, [int]$VisionPort, [int]$HarnessPort, [string]$PublicKey, $DotEnv, [switch]$IsolateNodeModules, [string]$Image)
+    param($Key, [int]$Port, [int]$VisionPort, [int]$HarnessPort, [string]$PublicKey, $DotEnv, [string]$Image)
+    # Outputs 'raced' when another terminal created the container first.
     if (-not $Image) { $Image = Resolve-CoderImage -DotEnv $DotEnv }
     $shots = Join-Path $script:HomeDir 'coder-screenshots'
     if (-not (Test-Path $shots)) { New-Item -ItemType Directory -Force $shots | Out-Null }
@@ -1319,6 +1455,7 @@ function New-CoderContainer {
         '--label','coder.managed=1',
         '--label',"coder.path=$($Key.Path)",
         '--label',"coder.hash=$($Key.Hash)",
+        '--label','coder.scope=home',
         '--label',"coder.vision.port=$VisionPort",
         '--label',"coder.harness.port=$HarnessPort",
         '--publish', "127.0.0.1:${Port}:22",
@@ -1365,11 +1502,33 @@ function New-CoderContainer {
     foreach ($e in (Get-CoderContainerEnv -DotEnv $DotEnv).GetEnumerator()) {
         $a += @('--env', "$($e.Key)=$($e.Value)")
     }
-    if ($IsolateNodeModules) { $a += @('--volume', "$($Key.Name)-nodemodules:$($Key.Mount)/node_modules") }
-    $a += $Image
+    # An empty read-only folder over each credential folder. The host's copy is untouched.
+    $hidden = Get-CoderHideCredential -DotEnv $DotEnv
+    $dirs = @()
+    if ($hidden -eq 'on') {
+        $dirs = @(Get-CoderHiddenDir -Key $Key)
+        $hidden = $dirs -join '|'
+    }
+    $a += @('--label', "coder.hidden=$hidden")
 
-    docker @a | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "docker run failed ($LASTEXITCODE)" }
+    # Again for each folder the system keeps docker itself out of: docker cannot cover one it
+    # cannot open, and for the same reason the container cannot read it. A failed run leaves its
+    # container behind, so that goes first.
+    while ($true) {
+        $t = @(foreach ($d in $dirs) { '--tmpfs'; "$($Key.Mount)/${d}:ro,size=4k,mode=0555" })
+        $said = @(docker @a @t $Image 2>&1)
+        if ($LASTEXITCODE -eq 0) {
+            $said | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { Write-Host "$_" }
+            return
+        }
+        $text = "$said"
+        if ($text.Contains('is already in use by container')) { return 'raced' }
+        docker rm $Key.Name 2>$null | Out-Null
+        $denied = @(if ($text -match 'operation not permitted|permission denied') {
+            $dirs | Where-Object { $text.Contains("to rootfs at `"$($Key.Mount)/$_`"") } })
+        if (-not $denied) { throw "docker run failed: $text" }
+        $dirs = @($dirs | Where-Object { $denied -notcontains $_ })
+    }
 }
 
 function Wait-CoderHealthy {
@@ -1568,44 +1727,43 @@ inside one, or point it at one:
 function Invoke-Coder {
     <#
     .SYNOPSIS
-        Drives the per-project coder container. Aliased to `coder`.
+        Drives your coder container. Aliased to `coder`.
     .DESCRIPTION
-        One container per project folder, keyed by the folder's path. The
-        container name, SSH port and Vision port are all derived from a hash of
-        that path, so the same folder always reaches the same container and two
-        projects never collide.
+        One container serves all your folders. It mounts your profile folder
+        (%USERPROFILE%) at /work/home, is created on first use and reused by
+        every later command, from any folder. A session opens in the folder you
+        ran coder in, or in the profile when that folder is outside it.
+
+        Credential folders such as ~\.ssh are hidden from the container;
+        CODER_HIDE_CREDENTIALS=off in the .env shows them.
 
         With no arguments, starts the container if needed and opens a shell.
     .PARAMETER Command
         ssh|start|up   open a shell (start first if needed); start/up do not attach
-        stop|restart   without attaching
+        stop|restart   stop or restart it; this ends every open session
         status|list    what is running
-        exec           run one command in a login shell
+        exec           run one command in a login shell, in this folder
         pwsh           open PowerShell, or run one command in it
         logs           tail container logs
         forward        add a port forward from another terminal
         url            reprint the last auth URL
-        vision         open this folder's Vision in the host browser
-        browser [url]  open the Harness, or url, in this project's Edge window, the one agents drive
+        vision         open Vision in the host browser
+        browser [url]  open the Harness, or url, in the Edge window the agents drive
         broker         the host browser broker: status|stop|start|rotate|autostart on|off
         doctor         in-container self-test
         pull           pull the published image (-Tag for another tag)
         rebuild        alias of pull; images are built by Coder-Build
-        clean          remove this project's container (shared volumes and Vision data stay)
+        clean          remove your container; ends every open session (shared volumes and Vision data stay)
     .PARAMETER Rest
         Remaining arguments, passed to the subcommand.
     .PARAMETER Path
-        Project folder to key off. Defaults to the current directory.
+        Folder to open in. Defaults to the current directory.
     .PARAMETER Tag
         For pull: the image tag to fetch instead of CODER_IMAGE_TAG - latest,
         a release version such as 1.4.0, or cdh-<version>.
-    .PARAMETER IsolateNodeModules
-        Put node_modules in a container-local volume instead of the bind mount.
-        Much faster on Windows, at the cost of node_modules being invisible
-        from the host.
     .EXAMPLE
         coder
-        Start the container for the current folder and open a shell.
+        Open a shell in your container, in the current folder.
     .EXAMPLE
         coder exec 'pac auth list'
         Run a single command without attaching.
@@ -1626,9 +1784,10 @@ function Invoke-Coder {
                      'exec','pwsh','logs','forward','url','vision','browser','broker','doctor','clean')]
         [string]$Command = 'ssh',
         [Parameter(Position=1, ValueFromRemainingArguments=$true)][string[]]$Rest,
-        [string]$Path = $PWD.Path,
+        [string]$Path,
         [string]$Tag,
-        [switch]$IsolateNodeModules,
+        # Retired with the one-container-per-folder design; accepted only to be refused.
+        [Parameter(DontShow)][switch]$IsolateNodeModules,
         # The options the old local image build took.
         # Hidden, and accepted only to be refused with a message that says where
         # images are built now, rather than PowerShell's "no such parameter".
@@ -1648,14 +1807,19 @@ function Invoke-Coder {
         throw "$($oldOptions -join ', ') is a build option, and coder no longer builds: images are built in the Coder-Build repository. coder pull fetches the published image."
     }
 
-    $key = Get-CoderKey -Path $Path
+    if ($IsolateNodeModules) {
+        throw '-IsolateNodeModules is gone: it tied a volume to one project when the container was created, and now one container serves every folder.'
+    }
+
+    $key = Get-CoderKey
+    $dir = Get-CoderSessionDir -Key $key -Path $Path
 
     switch ($Command.ToLowerInvariant()) {
 
         { $_ -in 'ssh','start','up','' } {
             Assert-CoderSsh
             $state = Get-CoderState
-            $port  = Resolve-CoderPort -Key $key -State $state
+            $port  = $null
             $pub   = Get-CoderPublicKey
 
             # Read once and hand it down: New-CoderContainer turns it into --env
@@ -1672,6 +1836,7 @@ function Invoke-Coder {
                 'paused'  { docker unpause $key.Name | Out-Null }
                 'absent'  { Assert-CoderImage -Image $image
                             Test-CoderImageHarness -DotEnv $dotenv -Image $image
+                            $port = Resolve-CoderPort -Key $key -State $state
                             $visionPort = Resolve-CoderPort -Key $key -State $state -Kind vision
                             $harnessPort = Resolve-CoderPort -Key $key -State $state -Kind harness
                             Write-Host "Creating $($key.Name) on port $port ..." -ForegroundColor Cyan
@@ -1679,13 +1844,26 @@ function Invoke-Coder {
                             # environment it was born with, so this is the last
                             # moment the fix is an edit rather than a `coder clean`.
                             Show-CoderProviderGap -ContainerEnv (Get-CoderContainerEnv -DotEnv $dotenv) -DotEnv $dotenv
-                            New-CoderContainer -Key $key -Port $port -VisionPort $visionPort -HarnessPort $harnessPort -PublicKey $pub -DotEnv $dotenv -Image $image -IsolateNodeModules:$IsolateNodeModules }
+                            $raced = New-CoderContainer -Key $key -Port $port -VisionPort $visionPort -HarnessPort $harnessPort -PublicKey $pub -DotEnv $dotenv -Image $image
+                            if ($raced) {
+                                Write-Host '  another terminal just created it; using that one' -ForegroundColor DarkGray
+                                $status = 'raced'
+                            } else { Show-CoderOldContainer } }
                 default   { docker start $key.Name | Out-Null }
             }
-            # A container we just created is correct by construction; anything
-            # older may predate the current .env.
+            # A container we just created is correct by construction. For any
+            # other, docker knows the port - one that lost the race may still be
+            # starting - and it may predate the current .env.
             if ($status -ne 'absent') {
+                $port = $null
+                for ($i = 0; $i -lt 50; $i++) {
+                    $port = Get-CoderContainerSshPort -Name $key.Name
+                    if ($port -or $status -ne 'raced') { break }
+                    Start-Sleep -Milliseconds 200
+                }
+                if (-not $port) { $port = Resolve-CoderPort -Key $key -State $state }
                 Show-CoderEnvDrift -Name $key.Name -DotEnv $dotenv -Image $image
+                Show-CoderHiddenDrift -Key $key -DotEnv $dotenv
                 $visionPort = Get-CoderVisionPort -Key $key -State $state
                 $harnessPort = Get-CoderHarnessPort -Key $key -State $state
             }
@@ -1701,26 +1879,28 @@ function Invoke-Coder {
             Connect-CoderBrowserBroker -Name $key.Name -DotEnv $dotenv
 
             if ($Command -in @('start','up')) {
-                Write-Host "$($key.Name) running on 127.0.0.1:$port -> $($key.Mount)" -ForegroundColor Green
+                $how = if ($status -eq 'running') { 'is already running' } else { 'running' }
+                Write-Host "$($key.Name) $how on 127.0.0.1:$port, your profile at $($key.Mount)" -ForegroundColor Green
                 Show-CoderVisionUrl -Name $key.Name -Port $visionPort
                 Show-CoderHarnessUrl -Name $key.Name -Port $harnessPort
                 return
             }
             Show-CoderVisionUrl -Name $key.Name -Port $visionPort
             Show-CoderHarnessUrl -Name $key.Name -Port $harnessPort
-            try   { & $script:SshExe @(Get-CoderSshArgs -Port $port) 'bash -l' }
+            # Sessions share one container, so an earlier one usually holds these already.
+            $free = @(3000, 5173 | Where-Object { Test-CoderPortFree $_ })
+            try   { & $script:SshExe @(Get-CoderSshArgs -Port $port -Forward $free) "CODER_WORKDIR=$(ConvertTo-CoderBashLiteral $dir) bash -l" }
             finally { if ($watch) { Stop-Job $watch -ErrorAction SilentlyContinue; Remove-Job $watch -Force -ErrorAction SilentlyContinue } }
         }
 
         'forward' {
             Assert-CoderSsh
             if (-not $Rest -or -not ($Rest[0] -match '^\d+$')) { throw 'usage: coder forward <port>' }
-            $state = Get-CoderState
-            $rec = $state.projects.PSObject.Properties | Where-Object Name -eq $key.Hash
-            if (-not $rec) { throw "No coder container registered for $($key.Path). Run 'coder start' first." }
+            $port = Get-CoderContainerSshPort -Name $key.Name
+            if (-not $port) { throw "The coder container is not running. Run 'coder start' first." }
             $p = $Rest[0]
             Write-Host "Forwarding localhost:$p -> container:$p (Ctrl+C to stop)" -ForegroundColor Cyan
-            & $script:SshExe @('-p',"$($rec.Value.sshPort)",'-i',$script:KeyPath,'-N',
+            & $script:SshExe @('-p',"$port",'-i',$script:KeyPath,'-N',
                 '-o','StrictHostKeyChecking=accept-new','-o',"UserKnownHostsFile=$script:KnownHosts",
                 '-o','ExitOnForwardFailure=yes','-L',"${p}:localhost:${p}",'coder@127.0.0.1')
         }
@@ -1732,7 +1912,7 @@ function Invoke-Coder {
         'vision' {
             switch (Get-CoderStatus $key.Name) {
                 'running' { }
-                'absent'  { throw "No coder container registered for $($key.Path). Run 'coder start' first." }
+                'absent'  { throw "There is no coder container yet. Run 'coder start' first." }
                 default   { throw 'Start the container first: coder start' }
             }
             $visionPort = Get-CoderVisionPort -Key $key -State (Get-CoderState)
@@ -1743,7 +1923,7 @@ function Invoke-Coder {
         'browser' {
             switch (Get-CoderStatus $key.Name) {
                 'running' { }
-                'absent'  { throw "No coder container registered for $($key.Path). Run 'coder start' first." }
+                'absent'  { throw "There is no coder container yet. Run 'coder start' first." }
                 default   { throw 'Start the container first: coder start' }
             }
             $b = Start-CoderBrowserBroker -DotEnv (Get-CoderDotEnv)
@@ -1769,8 +1949,10 @@ function Invoke-Coder {
 
         'broker' { Invoke-CoderBroker -Words $Rest }
 
+        # The image's login profile changes to CODER_WORKDIR whatever -w says, so
+        # the variable is what puts the command in the current folder.
         'exec' {
-            docker exec @(Get-CoderExecFlags) -u coder -w $key.Mount $key.Name bash -lc ($Rest -join ' ')
+            docker exec @(Get-CoderExecFlags) -u coder -w $key.Mount --env "CODER_WORKDIR=$dir" $key.Name bash -lc ($Rest -join ' ')
         }
 
         # pwsh goes through the container's `bash -lc` like exec,
@@ -1779,10 +1961,10 @@ function Invoke-Coder {
         # double-quote wrapping did to every $ in a PowerShell command.
         'pwsh' {
             $inner = if ($Rest) { "pwsh -NoLogo -Command $(ConvertTo-CoderBashLiteral ($Rest -join ' '))" } else { 'pwsh -NoLogo' }
-            docker exec @(Get-CoderExecFlags) -u coder -w $key.Mount $key.Name bash -lc $inner
+            docker exec @(Get-CoderExecFlags) -u coder -w $key.Mount --env "CODER_WORKDIR=$dir" $key.Name bash -lc $inner
         }
 
-        'doctor' { docker exec @(Get-CoderExecFlags) -u coder $key.Name bash -lc coder-doctor }
+        'doctor' { docker exec @(Get-CoderExecFlags) -u coder --env "CODER_WORKDIR=$dir" $key.Name bash -lc coder-doctor }
 
         'stop'   {
             docker stop $key.Name | Out-Null
@@ -1841,7 +2023,7 @@ function Invoke-Coder {
                 }
             if ($old) {
                 Write-Warning "no Vision port on $($old -join ', '): created before Vision was published."
-                Write-Host '  A container keeps the ports it was created with. To recreate one, from its folder: coder clean; coder start' -ForegroundColor DarkGray
+                Write-Host "  They are from an older coder and no longer used. When you need nothing inside them: docker rm -f $($old -join ' ')" -ForegroundColor DarkGray
             }
         }
 
@@ -2101,8 +2283,8 @@ function Select-CoderVolumeName {
           <project>_coder-config             the same volume when
                                              docker-compose created it - Compose
                                              prefixes its project name
-          coder-<folder>-<hash>-nodemodules  the per-project volume that
-                                             `coder -IsolateNodeModules` makes
+          coder-<folder>-<hash>-nodemodules  a volume the retired
+                                             -IsolateNodeModules option made
 
         A volume somebody else happened to name `myapp_coder-npm` would match
         the middle rule. That is accepted deliberately: the alternative is
@@ -2218,9 +2400,9 @@ function Show-CoderNukeWarning {
     Write-Host '    the npm and NuGet caches, and the containers SSH host key' -ForegroundColor DarkGray
     Write-Host ''
     Write-Host '  UNTOUCHED:' -ForegroundColor Green
-    Write-Host '    your project folders - they are bind mounts, not volumes' -ForegroundColor DarkGray
+    Write-Host '    your files - the profile is a bind mount, not a volume' -ForegroundColor DarkGray
     Write-Host '    your ~/.ssh, including known_hosts and the id_coder key pair' -ForegroundColor DarkGray
-    Write-Host "    ~\.coder - each agent CLI's settings, sign-in and sessions, and each project's Vision data in ~\.coder\vision; delete it by hand to reset them" -ForegroundColor DarkGray
+    Write-Host "    ~\.coder - each agent CLI's settings, sign-in and sessions, and the Vision data in ~\.coder\vision; delete it by hand to reset them" -ForegroundColor DarkGray
     Write-Host '    state.json, so each folder comes back on the port it had' -ForegroundColor DarkGray
     Write-Host '    every Docker container, image and volume this module does not own' -ForegroundColor DarkGray
     Write-Host ''
@@ -2452,9 +2634,9 @@ $script:SplashGradient = @('Yellow','Yellow','DarkYellow','Red',
 # The getting-started roster. Label and blurb are separate so the columns line
 # up whatever the longest label happens to be.
 $script:SplashCommands = @(
-    @{ Cmd = 'coder';             Text = "💻 - start this folder's container and open a shell in it" },
+    @{ Cmd = 'coder';             Text = "💻 - open a shell in your container, in this folder; starts it if needed" },
     @{ Cmd = 'coder pull';        Text = '💻 - pull the published image every container starts from' },
-    @{ Cmd = 'coder list';        Text = '💻 - every managed container, with its port, Vision URL and project folder' },
+    @{ Cmd = 'coder list';        Text = '💻 - every managed container, with its port, Vision URL and mounted folder' },
     @{ Cmd = 'killcoder';         Text = '🔪 - stop every managed container, leaving them on disk' },
     @{ Cmd = 'killcoder -Remove'; Text = '🔪 - stop and delete them; the shared volumes survive' },
     @{ Cmd = 'nukecoder';         Text = '💣 - delete the volumes and image too - warns, then asks y/n' }
