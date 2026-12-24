@@ -15,9 +15,10 @@ services:
       - "127.0.0.1:5173:5173"
     environment:
       CODER_AUTHORIZED_KEYS: "${CODER_AUTHORIZED_KEYS:-}"
-      CODER_WORKDIR: "${CODER_WORKDIR:-/work/project}"
+      # Where a shell opens. Your profile folder is /work/home, so ~/src/app is /work/home/src/app.
+      CODER_WORKDIR: "${CODER_WORKDIR:-/work/home}"
       # Native Linux Docker Engine only: set to `id -u` and `id -g` so the container's coder user
-      # takes your ids at start and can write to the bind-mounted project. Docker Desktop needs neither.
+      # takes your ids at start and can write to the bind-mounted profile. Docker Desktop needs neither.
       CODER_HOST_UID: "${CODER_HOST_UID:-}"
       CODER_HOST_GID: "${CODER_HOST_GID:-}"
       VISION_PUBLIC_PORT: "${CODER_VISION_PORT:-24022}"
@@ -44,8 +45,15 @@ services:
       PA_CLI_SP_CLIENT_ID: "${PA_CLI_SP_CLIENT_ID:-}"
       PA_CLI_SP_CLIENT_SECRET: "${PA_CLI_SP_CLIENT_SECRET:-}"
       PA_CLI_SP_TENANT_ID: "${PA_CLI_SP_TENANT_ID:-}"
+    # An empty read-only folder over your SSH keys and over coder's own settings, which hold the LLM
+    # keys. Compose cannot tell which folders exist, and docker creates a missing one on the host, so
+    # only these two are listed; `coder` hides every credential folder it finds (see README).
+    tmpfs:
+      - /work/home/.ssh:ro,size=4k,mode=0555
+      - /work/home/.config/coder:ro,size=4k,mode=0555
     volumes:
-      - .:/work/project
+      # Your user profile. Compose expands ~ on Windows, macOS and Linux.
+      - ~:/work/home
       - coder-config:/home/coder/.config
       - coder-secrets:/home/coder/.local/share
       - coder-npm:/home/coder/.npm
@@ -58,10 +66,10 @@ services:
       - ~/.coder/cop:/home/coder/.copilot  # level 2
       - ~/.coder/agy:/home/coder/.gemini  # level 3
       - ~/.coder/cld:/home/coder/.claude  # level 4
-      # Vision's data, one folder per project. The wrappers name it after the
+      # Vision's data, one folder per container. The wrappers name it after the
       # container; compose has the one container, so the folder is `coder`.
       - ~/.coder/vision/coder:/data/vision
-      # cdh's personal settings, one folder shared by every project.
+      # cdh's personal settings.
       - ~/.coder/cdh:/home/coder/.config/cdh
     shm_size: 1gb
     init: true

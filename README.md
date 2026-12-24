@@ -1,10 +1,11 @@
 # CODER
 
-CODER gives every project folder its own ready-made Linux container, with AI coding agents and Power Platform tools already installed. Type `coder` in a folder and you land in a shell inside that container, with your project files right there.
+CODER gives you a ready-made Linux container, with AI coding agents and Power Platform tools already installed. It opens in your user profile: type `coder` in any folder and you land in a shell inside the container, in that same folder, with your files right there.
 
 ```
-your project folder  ──  coder  ──►  a container just for it
-                                     (agents + tools inside, your files mounted)
+your profile folder  ──  coder  ──►  your container
+(C:\Users\you, /Users/you,            (agents + tools inside, your profile at /work/home)
+ /home/you)
 ```
 
 This page is everything you need to install CODER and set it up.
@@ -67,7 +68,7 @@ Open a **new** terminal afterwards. You now have three commands:
 
 | Command | Does |
 |---|---|
-| `coder` | starts this folder's container and opens a shell in it |
+| `coder` | opens a shell in your container, in the folder you are in. Starts the container if it is not running |
 | `killcoder` | stops every CODER container |
 | `nukecoder` | deletes everything CODER owns (containers, volumes, images) after asking. There is no undo. Your agent settings and Vision data in `~/.coder` are kept |
 
@@ -137,11 +138,12 @@ Codex lists the starting endpoint's models in `/model`. To start on a model of a
 | `VISION_DEMO_WORKSPACE` | set to `unrecognized` to open Vision on its Initiate page, as for a folder with no accepted framework. Empty by default |
 | `GIT_PERSONAL_ACCESS_TOKEN` | token for `https` git remotes. It is sent to every `https` host, so only clone from servers you trust |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | corporate proxy. `cn` adds `localhost` to `NO_PROXY` itself |
-| `NODE_EXTRA_CA_CERTS` | path to your company's CA bundle, as seen inside the container |
+| `NODE_EXTRA_CA_CERTS` | path to your company's CA bundle, as seen inside the container: `~/corp-ca.pem` is `/work/home/corp-ca.pem` |
 | `CODER_POSH_THEME` | prompt theme (default `powerline`). List them with `coder-posh-theme --list`. The default needs a Nerd Font: `coder-font export` |
 | `CODER_HEALTH_TIMEOUT` | seconds to wait for a new container to report healthy, default 300. A ceiling, not a delay; 0 skips the wait |
-| `CODER_VISION_PORT` | only for `docker compose up`: the host port Vision is published on, default 24022. `coder` ignores it and works out a port per folder |
-| `CODER_HARNESS_PORT` | only for `docker compose up`: the host port the Coder Harness web UI is published on, default 26022. `coder` ignores it and works out a port per folder in 26000-27999 |
+| `CODER_VISION_PORT` | only for `docker compose up`: the host port Vision is published on, default 24022. `coder` ignores it and works out its own |
+| `CODER_HIDE_CREDENTIALS` | `on` (default) hides your credential folders from the container; `off` shows them. See [What the container can see](#what-the-container-can-see) |
+| `CODER_HARNESS_PORT` | only for `docker compose up`: the host port the Coder Harness web UI is published on, default 26022. `coder` ignores it and works out its own in 26000-27999 |
 
 ## 4. Get the image and start
 
@@ -155,18 +157,60 @@ coder pull
 
 If the pull says `unauthorized` or `denied`, the package is not public yet. Sign in with a GitHub token that has `read:packages`: `docker login ghcr.io`.
 
-**Native Linux (Docker Engine):** `coder` passes your user and group ids to the container, and the container's `coder` user takes them when it starts, so it can write to your projects. Ids outside 1000-60000 are left alone. With `docker compose`, set `CODER_HOST_UID` and `CODER_HOST_GID` to the output of `id -u` and `id -g`.
+**Native Linux (Docker Engine):** `coder` passes your user and group ids to the container, and the container's `coder` user takes them when it starts, so it can write to your files. Ids outside 1000-60000 are left alone, and `coder` warns if the container then cannot open your profile. With `docker compose`, set `CODER_HOST_UID` and `CODER_HOST_GID` to the output of `id -u` and `id -g`.
 
-Then go to any project folder and start:
+Then start it from any folder:
 
 ```
 cd path/to/your/project
 coder
 ```
 
-The first time in a folder, CODER creates its container, makes an SSH key at `~/.ssh/id_coder` if you have none, and opens a shell with your project mounted. Type `exit` to leave. The container keeps running, and `coder` again reattaches.
+The first time, CODER creates your container, makes an SSH key at `~/.ssh/id_coder` if you have none, and opens a shell. Type `exit` to leave. The container keeps running.
+
+There is one container per user, not one per folder. Every later `coder`, from any folder or terminal, opens another shell in the same one:
+
+| You run | No container yet | Stopped | Running |
+|---|---|---|---|
+| `coder` | creates it, opens a shell | starts it, opens a shell | opens a shell |
+| `coder start` | creates it, prints its addresses | starts it, prints its addresses | says it is already running, prints its addresses |
+
+`coder stop`, `coder restart` and `coder clean` act on that one container, so they end every open shell.
 
 That first start prepares the container before its SSH server listens, so it can take a minute or two; `coder` says it is still starting while it waits. If it gives up and warns that the container `did not report healthy`, `coder logs` shows what it is doing and `CODER_HEALTH_TIMEOUT` raises the limit.
+
+### Which folder it opens in
+
+Your profile folder is `/work/home` in the container, on every system:
+
+| System | Profile folder | `coder` in | Opens in |
+|---|---|---|---|
+| Windows | `%USERPROFILE%` | `C:\Users\you\src\app` | `/work/home/src/app` |
+| macOS | `$HOME` | `/Users/you/src/app` | `/work/home/src/app` |
+| Linux, WSL | `$HOME` | `/home/you/src/app` | `/work/home/src/app` |
+
+From a folder outside your profile, such as `D:\work` or `/tmp`, it opens in `/work/home`. The container only sees your profile, so keep projects inside it. `coder --path DIR` (`-Path` on Windows) opens in another folder. `coder exec` and `coder pwsh` follow the same rule.
+
+The container's own `~` is `/home/coder`, which is separate, so nothing in the container overwrites your `~/.ssh` or `~/.gitconfig`.
+
+All your projects share the container, so two dev servers cannot use the same port in it. A shell forwards ports 3000 and 5173 to your computer unless another shell already does; `coder forward <port>` forwards any other.
+
+### What the container can see
+
+**Agents in the container can read, change and delete everything in your profile folder, apart from the folders hidden below.** Keep backups, and do not start CODER from an account whose files an agent should not touch.
+
+These appear as empty, read-only folders in the container. Your own copies are not changed:
+
+- `.ssh`, `.aws`, `.azure`, `.gnupg`, `.kube`, `.docker`, `.powerapps-cli`, `.config/gh`, `.config/gcloud`
+- CODER's own settings folder, which holds your model keys
+- the system's key store (macOS Keychains, Windows Credentials and Vault, Linux keyrings)
+- Chrome, Chromium, Edge and Firefox profiles, and Safari's data on macOS
+
+**Everything else is visible.** That includes single files such as `~/.netrc`, `~/.git-credentials` and `~/.npmrc`, any `.env` in your projects, and sign-ins that agent tools installed on your computer keep in `~/.claude`, `~/.codex` and similar folders. If those hold secrets, move them out of your profile.
+
+The list is fixed when the container is created. `coder` warns when a credential folder has appeared since. To show the hidden folders to agents, set `CODER_HIDE_CREDENTIALS=off` and run `coder clean; coder start`. `docker compose up` hides only `.ssh` and `.config/coder`.
+
+### Start working
 
 Inside, start the agent and check your setup:
 
@@ -179,13 +223,13 @@ From outside the container, `coder cn` starts the agent and `coder doctor` runs 
 
 ### Open Vision
 
-Every container also runs Vision, a web workbench for your project. `coder` prints its address whenever it starts a container or attaches to one:
+The container also runs Vision, a web workbench. It opens on your profile folder. `coder` prints its address whenever it starts a container or attaches to one:
 
 ```
 Vision: http://localhost:24612
 ```
 
-`coder vision` opens that address in your browser, and `coder status` and `coder list` show it too. The port is worked out from the folder's path, so the same folder gets the same port again and two folders get different ones, always in 24000 to 25999. If another project already holds a folder's port, the next free one is used. Only your own computer can open it: the port is published on `127.0.0.1` and nowhere else.
+`coder vision` opens that address in your browser, and `coder status` and `coder list` show it too. The port is worked out from your profile folder's path, so you get the same one again, always in 24000 to 25999. If something else already holds it, the next free one is used. Only your own computer can open it: the port is published on `127.0.0.1` and nowhere else.
 
 A container made before Vision existed has no port. `coder` says so and shows no address; `coder clean` and `coder start` make one that has it.
 
@@ -196,7 +240,7 @@ If Vision stops or crashes, the container restarts it by itself and stays health
 On Windows and macOS, agents can open pages in a real Edge window on your computer, so a site you sign in to there works for them too. `coder` starts the browser broker that makes this possible. An agent sees only the tabs opened for its own container, never your other tabs.
 
 ```
-coder browser                  open the Harness in this project's Edge window
+coder browser                  open the Harness in the agents' Edge window
 coder browser https://...      open a page there for the agent
 coder broker                   is the broker running?
 coder broker stop              stop it and close its Edge windows
@@ -214,7 +258,7 @@ coder clean
 coder start
 ```
 
-`coder clean` removes only this folder's container. Your files, CODER's shared volumes and this folder's Vision data stay. `coder start` tells you which settings went stale.
+`coder clean` removes your container and ends every open shell. Your files, CODER's shared volumes and the Vision data stay. `coder start` tells you which settings went stale.
 
 After changing `CODER_IMAGE` or `CODER_IMAGE_TAG`, pull first:
 
@@ -223,6 +267,15 @@ coder pull
 coder clean
 coder start
 ```
+
+### Upgrading from one container per folder
+
+Before 0.4.0, CODER made a container for every project folder. The first `coder` after upgrading makes the new one and lists the old ones. It never removes them, because one may still hold work that is not in a mounted folder. When you need nothing inside them, remove them with the `docker rm -f` command it prints.
+
+- Agent sign-ins and settings carry over. Vision data does not: each old container's stays in `~/.coder/vision/`.
+- Sign in again to sites in the agents' Edge window.
+- Paths changed from `/work/<folder>` to `/work/home/...`. Update `NODE_EXTRA_CA_CERTS` if you set it.
+- `--isolate-node-modules` (`-IsolateNodeModules`) is gone.
 
 ### Where agent settings live
 
@@ -239,16 +292,16 @@ There are no symlinks in between; `CODEX_HOME`, `COPILOT_HOME` and `CLAUDE_CONFI
 
 ### Where cdh keeps its settings
 
-cdh's personal settings live on your machine as well: `~/.coder/cdh` (`%USERPROFILE%\.coder\cdh` on Windows) is mounted at `/home/coder/.config/cdh`, the folder `DSH_HOME` names. One folder is shared by every project and every agent level, and it gets the same ownership and modes at boot as the agent folders. `coder clean`, `killcoder` and `nukecoder` all keep it.
+cdh's personal settings live on your machine as well: `~/.coder/cdh` (`%USERPROFILE%\.coder\cdh` on Windows) is mounted at `/home/coder/.config/cdh`, the folder `DSH_HOME` names. One folder is shared by every agent level, and it gets the same ownership and modes at boot as the agent folders. `coder clean`, `killcoder` and `nukecoder` all keep it.
 
-On Windows, Docker Desktop's file sharing ignores file modes, and cdh will not read a credentials file that others could read: the Harness login answered 503. `coder` therefore creates containers with `CODER_HOST_OS=windows` (with docker compose, set it in `.env`), and the image keeps that one file, `.credentials.yaml`, in the `coder-secrets` volume (`/home/coder/.local/share/cdh`) instead of `~/.coder/cdh`; every other cdh file stays in `~/.coder/cdh`. It is still shared by every project and kept by `coder clean`, but `nukecoder` deletes it. A `%USERPROFILE%\.coder\cdh\.credentials.yaml` from before this change is copied there once and is not read afterwards; you can delete it. A container created before this change needs `coder clean; coder start`, and `coder start` says so.
+On Windows, Docker Desktop's file sharing ignores file modes, and cdh will not read a credentials file that others could read: the Harness login answered 503. `coder` therefore creates containers with `CODER_HOST_OS=windows` (with docker compose, set it in `.env`), and the image keeps that one file, `.credentials.yaml`, in the `coder-secrets` volume (`/home/coder/.local/share/cdh`) instead of `~/.coder/cdh`; every other cdh file stays in `~/.coder/cdh`. It is still kept by `coder clean`, but `nukecoder` deletes it. A `%USERPROFILE%\.coder\cdh\.credentials.yaml` from before this change is copied there once and is not read afterwards; you can delete it. A container created before this change needs `coder clean; coder start`, and `coder start` says so.
 
 A container created before this mount existed keeps its cdh settings in the `coder-config` volume until `coder clean; coder start`. To carry them over, copy them out first, while the old container still exists: `docker cp <container name>:/home/coder/.config/cdh/. ~/.coder/cdh/`.
 
 ### Where Vision keeps its data
 
-Each container runs Vision, and Vision's database lives on your machine rather than inside the container: `~/.coder/vision/<container name>` (`%USERPROFILE%\.coder\vision\<container name>` on Windows) is mounted at `/data/vision`. There is one folder per project, and `coder status` prints the container name. Because it is on your machine, it is still there after `coder clean; coder start`. `coder clean`, `killcoder` and `nukecoder` all keep it, the same as your agent settings.
+Each container runs Vision, and Vision's database lives on your machine rather than inside the container: `~/.coder/vision/<container name>` (`%USERPROFILE%\.coder\vision\<container name>` on Windows) is mounted at `/data/vision`. `coder status` prints the container name. Because it is on your machine, it is still there after `coder clean; coder start`. `coder clean`, `killcoder` and `nukecoder` all keep it, the same as your agent settings.
 
 The `scratch` folder inside it is the exception. Vision can rebuild what is in it and may delete it at any time, so nothing in it is ever the only copy of your work.
 
-Folders pile up when you move or delete projects, because the name carries a hash of the project's path. To discard one project's Vision data, stop its container first (`coder stop` in that folder, or `coder clean`, which also removes it), then delete its `~/.coder/vision/<container name>` folder by hand. To discard all of it, stop every container with `killcoder` and delete `~/.coder/vision`. On native Linux the container may have handed the folder to its own user id, so deleting it can need `sudo`; that has not been tested.
+To discard the Vision data, stop the container first (`coder stop`, or `coder clean`, which also removes it), then delete its `~/.coder/vision/<container name>` folder by hand. Folders left by the old per-folder containers can go the same way. To discard all of it, stop every container with `killcoder` and delete `~/.coder/vision`. On native Linux the container may have handed the folder to its own user id, so deleting it can need `sudo`; that has not been tested.
